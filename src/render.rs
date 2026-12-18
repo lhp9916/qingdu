@@ -1,0 +1,1062 @@
+//! Markdown → HTML rendering, outline extraction, stats and syntect CSS.
+
+use std::collections::HashMap;
+use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::OnceLock;
+use std::time::Instant;
+
+use percent_encoding::{utf8_percent_encode, NON_ALPHANUMERIC};
+use pulldown_cmark::{Alignment, CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
+use serde::Serialize;
+use syntect::highlighting::ThemeSet;
+use syntect::html::{css_for_theme_with_class_style, ClassStyle, ClassedHTMLGenerator};
+use syntect::parsing::SyntaxSet;
+use syntect::util::LinesWithEndings;
+
+#[derive(Serialize, Clone, Debug)]
+pub struct OutlineItem {
+    pub level: u8,
+    pub id: String,
+    pub text: String,
+}
+
+#[derive(Serialize, Clone, Debug)]
+pub struct Stats {
+    pub words: usize,
+    pub minutes: usize,
+    pub bytes: usize,
+}
+
+#[derive(Serialize, Clone, Debug)]
+pub struct Doc {
+    pub path: Option<String>,
+    pub name: String,
+    pub html: String,
+    pub outline: Vec<OutlineItem>,
+    pub stats: Stats,
+    pub ms: f64,
+    pub mtime: u64,
+}
+
+static SYNTAX_SET: OnceLock<SyntaxSet> = OnceLock::new();
+static THEME_SET: OnceLock<ThemeSet> = OnceLock::new();
+static CSS_LIGHT: OnceLock<String> = OnceLock::new();
+static CSS_DARK: OnceLock<String> = OnceLock::new();
+
+/// Profiling counters: time spent inside syntect (ns), highlighted blocks, highlighted chars.
+pub static HL_NANOS: AtomicU64 = AtomicU64::new(0);
+pub static HL_BLOCKS: AtomicU64 = AtomicU64::new(0);
+pub static HL_CHARS: AtomicU64 = AtomicU64::new(0);
+
+pub fn syntax_set() -> &'static SyntaxSet {
+    SYNTAX_SET.get_or_init(SyntaxSet::load_defaults_newlines)
+}
+
+pub fn theme_set() -> &'static ThemeSet {
+    THEME_SET.get_or_init(ThemeSet::load_defaults)
+}
+
+/// Common fence languages whose regex tables are compiled ahead of time.
+const WARM_LANGS: &[&str] = &[
+    "rust", "js", "javascript", "jsx", "ts", "typescript", "tsx", "python", "py", "bash", "sh",
+    "shell", "zsh", "json", "html", "xml", "css", "scss", "c", "cpp", "c++", "csharp", "java",
+    "go", "sql", "yaml", "yml", "toml", "markdown", "md", "diff", "dockerfile", "ini", "php",
+    "ruby", "swift", "kotlin", "lua", "text",
+];
+
+/// Warm up the (fairly expensive) syntax/theme tables and both CSS variants.
+/// With syntect's fancy-regex backend each syntax compiles its regex set on first
+/// use (~200ms for Rust alone), so pay that once at startup instead of on the
+/// first document render.
+pub fn warmup() {
+    let ss = syntax_set();
+    let _ = syntax_css("light");
+    let _ = syntax_css("dark");
+    for lang in WARM_LANGS {
+        let syntax = ss
+            .find_syntax_by_token(lang)
+            .or_else(|| ss.find_syntax_by_extension(lang))
+            .unwrap_or_else(|| ss.find_syntax_plain_text());
+        let sample = WARM_SAMPLES
+            .iter()
+            .find(|(l, _)| l.eq_ignore_ascii_case(lang))
+            .map(|(_, s)| *s)
+            .unwrap_or(GENERIC_WARM_SAMPLE);
+        let mut gen = ClassedHTMLGenerator::new_with_class_style(syntax, ss, ClassStyle::Spaced);
+        for line in LinesWithEndings::from(sample) {
+            let _ = gen.parse_html_for_line_which_includes_newline(line);
+        }
+        let _ = gen.finalize();
+    }
+}
+
+const GENERIC_WARM_SAMPLE: &str = "// comment\n# comment\n/* block */\n<!-- html -->\nconst a = \"str\"; let x = 1;\nfn main() { return 0; }\n";
+
+/// Kitchen-sink snippets per language: syntect compiles each regex lazily on first
+/// use, so exercising common constructs up front keeps the first real document fast.
+const WARM_SAMPLES: &[(&str, &str)] = &[
+    ("rust", r##"//! Doc comment
+#[derive(Debug, Clone)]
+pub struct Point<'a, T: Copy> { pub x: T, pub y: &'a str }
+impl<'a, T: Copy + std::fmt::Debug> Point<'a, T> {
+    /// `inline code` in docs
+    pub fn new(x: T, y: &'a str) -> Self { Self { x, y } }
+    #[allow(dead_code)]
+    fn calc(&self, n: u32) -> Result<i64, String> {
+        let v = match n { 0 => 0i64, 1..=9 => n as i64 * 2, _ => { return Err(format!("bad {n}")); } };
+        let s = r#"raw "string" \n"#; let c = 'x'; let b = b"bytes"; let f = 1_000.5e-3f64;
+        let cl = |a: i64| -> i64 { a + v };
+        println!("{} {} {:?} {c} {b:?} {f} {s}", cl(1), self.x, self.y);
+        unsafe { let p = &self.x as *const T; let _ = *p; }
+        Ok(v)
+    }
+}
+macro_rules! m { ($x:expr) => { $x + 1 }; }
+trait Tr { fn go(&self) {} }
+enum E { A, B(u8), C { z: bool } }
+use std::collections::{HashMap, HashSet};
+"##),
+    ("js", r##"import React, { useState } from "react";
+import * as fs from 'node:fs';
+/** JSDoc @param {string} name @returns {Promise<number>} */
+export default class Widget extends Base {
+  static count = 0;
+  #secret = 42;
+  constructor(a = 1, ...rest) { super(a); this.name = `w-${a + 1}`; }
+  async *stream() { yield await fetch("https://api.example.com/v1?q=1", { method: "POST", body: JSON.stringify({ a }) }); }
+  get value() { return this.#secret ?? 0; }
+  set value(v) { this.#secret = v; }
+}
+const re = /^[a-z_][\w.-]*$/gi, big = 0x1f + 1e3 + .25e-2 + 123n;
+let ok = true && !false || null === undefined ? 1 : 0;
+switch (ok) { case true: break; default: console.warn(`x${ok}`); }
+try { throw new TypeError("boom"); } catch (err) { console.error(err?.message || String(err)); } finally { ok = !ok; }
+const fn = async (x) => { for (const t of [1, 2, 3]) { if (t > x) return t; } return 0; };
+function* gen() { yield* [1, 2]; }
+// line comment
+/* block comment */
+const el = <Widget prop={true} {...rest}>{fn(2)}</Widget>;
+export { fs, fn, gen };
+"##),
+    ("python", r##"#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""Module docstring with `code` and unicode 中文."""
+from __future__ import annotations
+import os, sys as system
+from typing import Dict, List, Optional
+@dataclass
+class Point:
+    x: float = 0.0
+    y: float = 0.0
+    def dist(self, other: "Point") -> float:
+        return ((self.x - other.x) ** 2 + (self.y - other.y) ** 2) ** 0.5
+async def main(items: List[int] = [1, 2, 3]) -> Optional[int]:
+    total = 0
+    for i, v in enumerate(items):
+        if v % 2 == 0: continue
+        elif v > 10: break
+        else: total += v
+    try:
+        with open("data.txt", "r", encoding="utf-8") as f:
+            data = f.read()
+        while total < 100: total *= 2
+    except (OSError, ValueError) as exc:
+        raise RuntimeError(f"failed: {exc!r}") from exc
+    finally:
+        print('done', {k: v for k, v in os.environ.items()}, lambda z: z * 2)
+    return await asyncio.sleep(0) or None
+"##),
+    ("bash", r##"#!/usr/bin/env bash
+set -euo pipefail
+NAME="${1:-world}"
+export PATH="$HOME/bin:$PATH"
+foo() { local n=$#; echo "hello $NAME ($n)"; }
+for f in *.md; do
+  case "$f" in
+    *.draft) echo "skip $f" ;;
+    *) printf '%s\n' "$(basename "$f")" ;;
+  esac
+done
+if [[ -f /etc/passwd && ! -z "$NAME" ]]; then grep -nE '^root:' /etc/passwd | cut -d: -f1 > /tmp/out.txt; fi
+cat <<'EOF'
+heredoc text $notexpanded
+EOF
+"##),
+    ("json", r##"{ "name": "qingdu", "version": 1, "ok": true, "off": false, "nil": null, "list": [1, -2.5, 3e4, "x"], "nested": { "k": { "deep": [true] } } }
+"##),
+    ("ts", r##"import type { Request, Response } from "express";
+interface User<T extends string = string> { id: number; name: T; tags?: ReadonlyArray<string>; }
+type Result<T> = { ok: true; value: T } | { ok: false; error: Error };
+enum Color { Red = 1, Green = "g" }
+const handler = async (req: Request, res: Response): Promise<void> => { const u = req.body as User; if (!u?.name) { res.status(400).json({ error: "bad" }); return; } res.json(`hi ${u.name}`); };
+class Store<T> { private items: Map<string, T> = new Map(); get(k: string): T | undefined { return this.items.get(k); } }
+export default handler;
+"##),
+    ("css", r##"/* theme */ @import url("base.css"); :root { --accent: #0969da; --reading-size: 16px; }
+@media (prefers-color-scheme: dark) { body > .content { background: rgb(13, 17, 23); color: #e6edf3 !important; } }
+a:hover, .btn::after { border: 1px solid rgba(255, 255, 255, .12); transform: translateX(calc(100% - 2px)); }
+"##),
+    ("html", r##"<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8"><title>t</title><link rel="stylesheet" href="a.css"></head><body><div class="x" data-id="1" style="display:none"><!-- comment --><script>const a = 1 < 2;</script><img src="a.png" alt="x" /></div></body></html>
+"##),
+];
+
+/// Highlight CSS for the requested mode ("dark" → dark palette, anything else → light).
+pub fn syntax_css(mode: &str) -> &'static str {
+    let dark = mode.eq_ignore_ascii_case("dark");
+    let cell = if dark { &CSS_DARK } else { &CSS_LIGHT };
+    cell.get_or_init(|| {
+        let ts = theme_set();
+        let name = if dark { "base16-ocean.dark" } else { "InspiredGitHub" };
+        let theme = ts.themes.get(name).or_else(|| ts.themes.values().next());
+        let raw = match theme {
+            Some(t) => css_for_theme_with_class_style(t, ClassStyle::Spaced).unwrap_or_default(),
+            None => String::new(),
+        };
+        // syntect's stock themes have a few low-contrast token colours (comments,
+        // strings, punctuation). Nudge every `color:` value until it clears 4.5:1
+        // against the code-block background, keeping the hue.
+        let bg = if dark { (23u8, 26u8, 34u8) } else { (246u8, 248u8, 250u8) };
+        adjust_syntax_css_contrast(&raw, bg, !dark)
+    })
+}
+
+fn srgb_lin(v: u8) -> f64 {
+    let c = v as f64 / 255.0;
+    if c <= 0.03928 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) }
+}
+
+fn rel_lum(c: (u8, u8, u8)) -> f64 {
+    0.2126 * srgb_lin(c.0) + 0.7152 * srgb_lin(c.1) + 0.0722 * srgb_lin(c.2)
+}
+
+fn contrast_ratio(a: (u8, u8, u8), b: (u8, u8, u8)) -> f64 {
+    let (l1, l2) = (rel_lum(a), rel_lum(b));
+    let (hi, lo) = if l1 >= l2 { (l1, l2) } else { (l2, l1) };
+    (hi + 0.05) / (lo + 0.05)
+}
+
+fn hex_byte(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn parse_hex3(s: &str) -> Option<(u8, u8, u8)> {
+    let b = s.as_bytes();
+    if b.len() != 6 {
+        return None;
+    }
+    Some((
+        hex_byte(b[0])? * 16 + hex_byte(b[1])?,
+        hex_byte(b[2])? * 16 + hex_byte(b[3])?,
+        hex_byte(b[4])? * 16 + hex_byte(b[5])?,
+    ))
+}
+
+fn push_hex(out: &mut String, c: (u8, u8, u8)) {
+    use std::fmt::Write;
+    let _ = write!(out, "#{:02x}{:02x}{:02x}", c.0, c.1, c.2);
+}
+
+/// Rewrite every `color: #rrggbb` value in a syntect stylesheet so its contrast
+/// against `bg` is at least 4.6:1, mixing towards black (light themes) or white
+/// (dark themes). Backgrounds / font styles are left untouched.
+fn adjust_syntax_css_contrast(css: &str, bg: (u8, u8, u8), darken: bool) -> String {
+    let mut out = String::with_capacity(css.len() + 64);
+    for line in css.split_inclusive('\n') {
+        let is_color_prop = line.contains("color:") && !line.contains("background");
+        if !is_color_prop {
+            out.push_str(line);
+            continue;
+        }
+        let bytes = line.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] == b'#' && i + 7 <= bytes.len() {
+                if let Some(rgb) = parse_hex3(&line[i + 1..i + 7]) {
+                    let mut c = rgb;
+                    let target: (u8, u8, u8) = if darken { (0, 0, 0) } else { (255, 255, 255) };
+                    let mut t = 0.0f64;
+                    while contrast_ratio(c, bg) < 4.6 && t < 1.0 {
+                        t += 0.04;
+                        let mix = |a: u8, b: u8| -> u8 { ((a as f64) * (1.0 - t) + (b as f64) * t).round() as u8 };
+                        c = (mix(rgb.0, target.0), mix(rgb.1, target.1), mix(rgb.2, target.2));
+                    }
+                    push_hex(&mut out, c);
+                    i += 7;
+                    continue;
+                }
+            }
+            // Copy one UTF-8 scalar verbatim.
+            let ch_len = line[i..].chars().next().map(|c| c.len_utf8()).unwrap_or(1);
+            out.push_str(&line[i..i + ch_len]);
+            i += ch_len;
+        }
+    }
+    out
+}
+
+pub fn escape_html(s: &str, out: &mut String) {
+    for c in s.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            _ => out.push(c),
+        }
+    }
+}
+
+fn escaped(s: &str) -> String {
+    let mut o = String::with_capacity(s.len() + 8);
+    escape_html(s, &mut o);
+    o
+}
+
+fn heading_level(level: HeadingLevel) -> u8 {
+    match level {
+        HeadingLevel::H1 => 1,
+        HeadingLevel::H2 => 2,
+        HeadingLevel::H3 => 3,
+        HeadingLevel::H4 => 4,
+        HeadingLevel::H5 => 5,
+        HeadingLevel::H6 => 6,
+    }
+}
+
+fn is_cjk(c: char) -> bool {
+    matches!(c as u32,
+        0x3040..=0x30FF      // kana
+        | 0x3400..=0x4DBF    // CJK ext A
+        | 0x4E00..=0x9FFF    // CJK unified
+        | 0xAC00..=0xD7AF    // hangul
+        | 0xF900..=0xFAFF    // compatibility ideographs
+        | 0x20000..=0x2A6DF  // ext B
+    )
+}
+
+fn count_words(text: &str) -> usize {
+    let mut words = 0usize;
+    let mut in_word = false;
+    for c in text.chars() {
+        if is_cjk(c) {
+            words += 1;
+            in_word = false;
+        } else if c.is_alphanumeric() {
+            if !in_word {
+                words += 1;
+                in_word = true;
+            }
+        } else if c == '\'' || c == '_' {
+            // keep contractions / snake_case as one word
+        } else {
+            in_word = false;
+        }
+    }
+    words
+}
+
+/// Lexically normalize a path (resolve `.` and `..` without touching the filesystem).
+pub fn normalize_path(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !out.pop() {
+                    out.push("..");
+                }
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+/// Turn an image destination into the URL the webview should load.
+/// Relative paths are resolved against the markdown file's directory and
+/// rewritten to `/local?path=<urlencoded absolute path>`.
+fn rewrite_image_src(dest: &str, base_dir: Option<&Path>) -> String {
+    let trimmed = dest.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    if trimmed.is_empty()
+        || lower.starts_with("http://")
+        || lower.starts_with("https://")
+        || lower.starts_with("data:")
+        || lower.starts_with("//")
+        || lower.starts_with("blob:")
+        || lower.starts_with("mailto:")
+    {
+        return trimmed.to_string();
+    }
+    if lower.starts_with("/local?path=") {
+        return trimmed.to_string();
+    }
+
+    let mut raw = trimmed.to_string();
+    // file:///C:/x.png → C:/x.png
+    if lower.starts_with("file:///") {
+        raw = trimmed[8..].to_string();
+    } else if lower.starts_with("file://") {
+        raw = trimmed[7..].to_string();
+    }
+    // strip query/fragment and decode %20 style escapes
+    if let Some(i) = raw.find(|c| c == '?' || c == '#') {
+        raw.truncate(i);
+    }
+    let decoded = percent_encoding::percent_decode_str(&raw)
+        .decode_utf8_lossy()
+        .into_owned();
+    let decoded = decoded.replace('/', &std::path::MAIN_SEPARATOR.to_string());
+
+    let p = PathBuf::from(&decoded);
+    let abs: PathBuf = if p.is_absolute() {
+        p
+    } else if let Some(base) = base_dir {
+        base.join(p)
+    } else {
+        // cannot resolve without a base dir → keep as authored
+        return trimmed.to_string();
+    };
+    let norm = normalize_path(&abs);
+    let s = norm.to_string_lossy().replace('\\', "/");
+    format!("/local?path={}", utf8_percent_encode(&s, NON_ALPHANUMERIC))
+}
+
+/// Extract a usable syntect token from a fence info string ("rust,no_run" → "rust").
+fn lang_token(info: &str) -> String {
+    let first = info
+        .trim()
+        .split(|c: char| c.is_whitespace() || c == ',' || c == '{' || c == ':')
+        .next()
+        .unwrap_or("");
+    first
+        .trim()
+        .trim_matches(|c| c == '.' || c == '{' || c == '}')
+        .to_ascii_lowercase()
+}
+
+fn is_plain_token(token: &str) -> bool {
+    token.is_empty() || matches!(token, "text" | "txt" | "plain" | "plaintext" | "none")
+}
+
+fn highlight_code(code: &str, token: &str, ss: &SyntaxSet) -> String {
+    if is_plain_token(token) {
+        return escaped(code);
+    }
+    let syntax = match ss
+        .find_syntax_by_token(token)
+        .or_else(|| ss.find_syntax_by_extension(token))
+    {
+        Some(s) => s,
+        None => return escaped(code),
+    };
+    let mut gen = ClassedHTMLGenerator::new_with_class_style(syntax, ss, ClassStyle::Spaced);
+    for line in LinesWithEndings::from(code) {
+        let _ = gen.parse_html_for_line_which_includes_newline(line);
+    }
+    gen.finalize()
+}
+
+struct CodeJob {
+    lang_info: String,
+    code: String,
+}
+
+/// Documents whose fenced code totals at most this many chars are always fully
+/// syntax-highlighted (no time cap), so ordinary articles look perfect.
+const HL_FULL_CHARS: usize = 24_000;
+/// Large documents: time budget (ms) for syntax highlighting. Once exceeded, the
+/// remaining code blocks are emitted as escaped plain text (still inside the same
+/// `.code-block` markup) so a 1MB document stays well under 100ms.
+const HL_BUDGET_MS: u64 = 40;
+/// Large documents: never hand a single gigantic code block to syntect synchronously.
+const HL_JOB_MAX_CHARS: usize = 8_000;
+/// Below this many chars, plain sequential highlighting is faster than spawning threads.
+const HL_PARALLEL_MIN_CHARS: usize = 4_000;
+
+fn plain_code(code: &str) -> String {
+    escaped(code)
+}
+
+/// Highlight every code block of a document. Small documents are highlighted
+/// sequentially in full; large ones are spread across CPU cores under a time
+/// budget (syntect's fancy-regex backend takes a global scope lock, so scaling
+/// is modest — the budget is what guarantees the latency ceiling).
+fn highlight_jobs(jobs: &[CodeJob], ss: &'static SyntaxSet) -> Vec<String> {
+    let n = jobs.len();
+    let mut outputs: Vec<String> = vec![String::new(); n];
+    if n == 0 {
+        return outputs;
+    }
+    let t0 = Instant::now();
+    let total_chars: usize = jobs.iter().map(|j| j.code.len()).sum();
+    let budget_ms = std::env::var("QINGDU_HL_BUDGET_MS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(HL_BUDGET_MS);
+    // Only very large documents get the time cap / per-block cap.
+    let large = total_chars > HL_FULL_CHARS;
+    let deadline = t0 + std::time::Duration::from_millis(if large { budget_ms } else { u64::MAX / 2 });
+    let avail = std::thread::available_parallelism().map(|p| p.get()).unwrap_or(1);
+    let threads = avail.min(n).min(16);
+    let mut highlighted_chars = 0u64;
+    let mut highlighted_blocks = 0u64;
+
+    if threads <= 1 || total_chars < HL_PARALLEL_MIN_CHARS || n <= 8 {
+        for (job, slot) in jobs.iter().zip(outputs.iter_mut()) {
+            let over_budget = large && Instant::now() >= deadline;
+            if over_budget || (large && job.code.len() > HL_JOB_MAX_CHARS) {
+                *slot = plain_code(&job.code);
+            } else {
+                *slot = highlight_code(&job.code, &lang_token(&job.lang_info), ss);
+                highlighted_chars += job.code.len() as u64;
+                highlighted_blocks += 1;
+            }
+        }
+    } else {
+        let next = AtomicU64::new(0);
+        let parts: Vec<Vec<(usize, String, bool)>> = std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(threads);
+            for _ in 0..threads {
+                let next = &next;
+                handles.push(scope.spawn(move || {
+                    let mut local: Vec<(usize, String, bool)> = Vec::new();
+                    loop {
+                        let i = next.fetch_add(1, Ordering::Relaxed) as usize;
+                        if i >= n {
+                            break;
+                        }
+                        let job = &jobs[i];
+                        let late = large && Instant::now() >= deadline;
+                        if late || (large && job.code.len() > HL_JOB_MAX_CHARS) {
+                            local.push((i, plain_code(&job.code), false));
+                        } else {
+                            let html = highlight_code(&job.code, &lang_token(&job.lang_info), ss);
+                            local.push((i, html, true));
+                        }
+                    }
+                    local
+                }));
+            }
+            handles
+                .into_iter()
+                .map(|h| h.join().unwrap_or_default())
+                .collect()
+        });
+        for part in parts {
+            for (i, html, did_hl) in part {
+                if did_hl {
+                    highlighted_chars += jobs[i].code.len() as u64;
+                    highlighted_blocks += 1;
+                }
+                outputs[i] = html;
+            }
+        }
+    }
+    HL_NANOS.fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    HL_BLOCKS.fetch_add(highlighted_blocks, Ordering::Relaxed);
+    HL_CHARS.fetch_add(highlighted_chars, Ordering::Relaxed);
+    outputs
+}
+
+struct Writer<'a> {
+    out: String,
+    base_dir: Option<&'a Path>,
+    outline: Vec<OutlineItem>,
+    heading_count: usize,
+    in_heading: Option<(u8, String, String)>,
+    /// (lang_info, job index) while inside a code block.
+    code: Option<(String, usize)>,
+    image: Option<(String, String, String)>, // dest, title, alt buffer
+    last_li_pos: Option<usize>,
+    table_align: Vec<Alignment>,
+    in_table_head: bool,
+    table_cell: usize,
+    fn_numbers: HashMap<String, usize>,
+    fn_order: Vec<String>,
+    cur_fn: Option<String>,
+}
+
+impl<'a> Writer<'a> {
+    fn new(base_dir: Option<&'a Path>) -> Self {
+        Writer {
+            out: String::with_capacity(16 * 1024),
+            base_dir,
+            outline: Vec::new(),
+            heading_count: 0,
+            in_heading: None,
+            code: None,
+            image: None,
+            last_li_pos: None,
+            table_align: Vec::new(),
+            in_table_head: false,
+            table_cell: 0,
+            fn_numbers: HashMap::new(),
+            fn_order: Vec::new(),
+            cur_fn: None,
+        }
+    }
+
+    fn footnote_number(&mut self, name: &str) -> usize {
+        if let Some(n) = self.fn_numbers.get(name) {
+            return *n;
+        }
+        let n = self.fn_numbers.len() + 1;
+        self.fn_numbers.insert(name.to_string(), n);
+        self.fn_order.push(name.to_string());
+        n
+    }
+
+    fn write_code_block(&mut self, lang_info: &str, highlighted: &str) {
+        let token = lang_token(lang_info);
+        let display = if token.is_empty() { "text".to_string() } else { token.clone() };
+        self.out.push_str("<div class=\"code-block\" data-lang=\"");
+        self.out.push_str(&escaped(&display));
+        self.out.push_str("\"><div class=\"code-bar\"><span class=\"code-lang\">");
+        self.out.push_str(&escaped(&display));
+        self.out.push_str("</span><button class=\"copy-btn\" type=\"button\">复制</button></div><pre class=\"syntax\"><code>");
+        self.out.push_str(highlighted);
+        self.out.push_str("</code></pre></div>\n");
+    }
+
+    fn emit_img(&mut self, dest: &str, title: &str, alt: &str) {
+        let src = rewrite_image_src(dest, self.base_dir);
+        self.out.push_str("<img src=\"");
+        self.out.push_str(&escaped(&src));
+        self.out.push_str("\" alt=\"");
+        self.out.push_str(&escaped(alt));
+        if !title.is_empty() {
+            self.out.push_str("\" title=\"");
+            self.out.push_str(&escaped(title));
+        }
+        self.out.push_str("\" />");
+    }
+}
+
+fn table_align_attr(a: Option<&Alignment>) -> &'static str {
+    match a {
+        Some(Alignment::Left) => " style=\"text-align: left\"",
+        Some(Alignment::Center) => " style=\"text-align: center\"",
+        Some(Alignment::Right) => " style=\"text-align: right\"",
+        _ => "",
+    }
+}
+
+pub struct RenderOutput {
+    pub html: String,
+    pub outline: Vec<OutlineItem>,
+    pub words: usize,
+}
+
+/// Owned mirror of pulldown events so code blocks can be highlighted up-front.
+enum Ev {
+    Start(Tag<'static>),
+    End(TagEnd),
+    Text(String),
+    Code(String),
+    InlineMath(String),
+    DisplayMath(String),
+    Html(String),
+    InlineHtml(String),
+    FootnoteReference(String),
+    SoftBreak,
+    HardBreak,
+    Rule,
+    TaskListMarker(bool),
+}
+
+fn own(tag: Tag<'_>) -> Tag<'static> {
+    use pulldown_cmark::CowStr;
+    fn c(s: &str) -> CowStr<'static> {
+        CowStr::from(s.to_string())
+    }
+    match tag {
+        Tag::Paragraph => Tag::Paragraph,
+        Tag::Heading { level, id, classes, attrs } => Tag::Heading {
+            level,
+            id: id.map(|s| c(&s)),
+            classes: classes.iter().map(|s| c(s)).collect(),
+            attrs: attrs.iter().map(|(k, v)| (c(k), v.as_ref().map(|x| c(x)))).collect(),
+        },
+        Tag::BlockQuote(k) => Tag::BlockQuote(k),
+        Tag::CodeBlock(CodeBlockKind::Indented) => Tag::CodeBlock(CodeBlockKind::Indented),
+        Tag::CodeBlock(CodeBlockKind::Fenced(s)) => Tag::CodeBlock(CodeBlockKind::Fenced(c(&s))),
+        Tag::HtmlBlock => Tag::HtmlBlock,
+        Tag::List(n) => Tag::List(n),
+        Tag::Item => Tag::Item,
+        Tag::FootnoteDefinition(s) => Tag::FootnoteDefinition(c(&s)),
+        Tag::Table(a) => Tag::Table(a),
+        Tag::TableHead => Tag::TableHead,
+        Tag::TableRow => Tag::TableRow,
+        Tag::TableCell => Tag::TableCell,
+        Tag::Emphasis => Tag::Emphasis,
+        Tag::Strong => Tag::Strong,
+        Tag::Strikethrough => Tag::Strikethrough,
+        Tag::Superscript => Tag::Superscript,
+        Tag::Subscript => Tag::Subscript,
+        Tag::Link { link_type, dest_url, title, id } => Tag::Link {
+            link_type,
+            dest_url: c(&dest_url),
+            title: c(&title),
+            id: c(&id),
+        },
+        Tag::Image { link_type, dest_url, title, id } => Tag::Image {
+            link_type,
+            dest_url: c(&dest_url),
+            title: c(&title),
+            id: c(&id),
+        },
+        Tag::MetadataBlock(k) => Tag::MetadataBlock(k),
+        Tag::DefinitionList => Tag::DefinitionList,
+        Tag::DefinitionListTitle => Tag::DefinitionListTitle,
+        Tag::DefinitionListDefinition => Tag::DefinitionListDefinition,
+    }
+}
+
+/// Render markdown text into HTML. `base_dir` is the directory of the source file (if any).
+pub fn render_markdown(text: &str, base_dir: Option<&Path>) -> RenderOutput {
+    let mut opts = Options::empty();
+    opts.insert(Options::ENABLE_TABLES);
+    opts.insert(Options::ENABLE_STRIKETHROUGH);
+    opts.insert(Options::ENABLE_TASKLISTS);
+    opts.insert(Options::ENABLE_FOOTNOTES);
+
+    // Pass 1: collect events, pulling out code blocks for parallel highlighting.
+    let mut events: Vec<Ev> = Vec::new();
+    let mut jobs: Vec<CodeJob> = Vec::new();
+    let mut job_of_start: HashMap<usize, usize> = HashMap::new();
+    {
+        let mut cur_code: Option<(usize, String, String)> = None; // start_idx, lang, buf
+        for ev in Parser::new_ext(text, opts) {
+            if let Some((_, _, ref mut buf)) = cur_code {
+                match ev {
+                    Event::End(TagEnd::CodeBlock) => {
+                        let (start_idx, lang_info, code) = cur_code.take().unwrap();
+                        let job_idx = jobs.len();
+                        jobs.push(CodeJob { lang_info, code });
+                        job_of_start.insert(start_idx, job_idx);
+                        events.push(Ev::End(TagEnd::CodeBlock));
+                    }
+                    Event::Text(t) => buf.push_str(&t),
+                    _ => {}
+                }
+                continue;
+            }
+            let ev_idx = events.len();
+            match ev {
+                Event::Start(Tag::CodeBlock(kind)) => {
+                    let lang = match kind {
+                        CodeBlockKind::Fenced(info) => info.to_string(),
+                        CodeBlockKind::Indented => String::new(),
+                    };
+                    cur_code = Some((ev_idx, lang, String::new()));
+                    events.push(Ev::Start(Tag::CodeBlock(CodeBlockKind::Indented)));
+                }
+                Event::Start(tag) => events.push(Ev::Start(own(tag))),
+                Event::End(tag) => events.push(Ev::End(tag)),
+                Event::Text(t) => events.push(Ev::Text(t.into_string())),
+                Event::Code(t) => events.push(Ev::Code(t.into_string())),
+                Event::InlineMath(t) => events.push(Ev::InlineMath(t.into_string())),
+                Event::DisplayMath(t) => events.push(Ev::DisplayMath(t.into_string())),
+                Event::Html(t) => events.push(Ev::Html(t.into_string())),
+                Event::InlineHtml(t) => events.push(Ev::InlineHtml(t.into_string())),
+                Event::FootnoteReference(t) => events.push(Ev::FootnoteReference(t.into_string())),
+                Event::SoftBreak => events.push(Ev::SoftBreak),
+                Event::HardBreak => events.push(Ev::HardBreak),
+                Event::Rule => events.push(Ev::Rule),
+                Event::TaskListMarker(b) => events.push(Ev::TaskListMarker(b)),
+            }
+        }
+    }
+
+    // Pass 2: syntax highlight all code blocks (parallel worker threads).
+    let ss = syntax_set();
+    let hl = highlight_jobs(&jobs, ss);
+
+    // Pass 3: emit HTML in document order.
+    let mut w = Writer::new(base_dir);
+    for (ev_idx, event) in events.into_iter().enumerate() {
+        // While inside an image, collect its alt text and swallow inner markup.
+        if let Some((_, _, ref mut alt)) = w.image {
+            match event {
+                Ev::End(TagEnd::Image) => {
+                    let (dest, title, alt_text) = w.image.take().unwrap();
+                    w.emit_img(&dest, &title, &alt_text);
+                }
+                Ev::Text(t) | Ev::Code(t) => alt.push_str(&t),
+                Ev::SoftBreak | Ev::HardBreak => alt.push(' '),
+                _ => {}
+            }
+            continue;
+        }
+        // While inside a code block, only the End event matters.
+        if let Some((ref lang, job_idx)) = w.code {
+            if let Ev::End(TagEnd::CodeBlock) = event {
+                let lang = lang.clone();
+                let highlighted = hl.get(job_idx).map(|s| s.as_str()).unwrap_or("");
+                w.code = None;
+                w.write_code_block(&lang, highlighted);
+            }
+            continue;
+        }
+
+        match event {
+            Ev::Start(tag) => match tag {
+                Tag::Paragraph => w.out.push_str("<p>"),
+                Tag::Heading { level, .. } => {
+                    let lvl = heading_level(level);
+                    w.heading_count += 1;
+                    let id = format!("h-{}", w.heading_count);
+                    w.out.push_str(&format!("<h{} id=\"{}\">", lvl, id));
+                    w.in_heading = Some((lvl, id, String::new()));
+                }
+                Tag::BlockQuote(_) => w.out.push_str("<blockquote>\n"),
+                Tag::CodeBlock(_) => {
+                    let job_idx = job_of_start.get(&ev_idx).copied().unwrap_or(usize::MAX);
+                    let lang = jobs.get(job_idx).map(|j| j.lang_info.clone()).unwrap_or_default();
+                    w.code = Some((lang, job_idx));
+                }
+                Tag::HtmlBlock => {}
+                Tag::List(start) => match start {
+                    Some(n) if n != 1 => w.out.push_str(&format!("<ol start=\"{}\">\n", n)),
+                    Some(_) => w.out.push_str("<ol>\n"),
+                    None => w.out.push_str("<ul>\n"),
+                },
+                Tag::Item => {
+                    w.last_li_pos = Some(w.out.len());
+                    w.out.push_str("<li>");
+                }
+                Tag::FootnoteDefinition(name) => {
+                    let n = w.footnote_number(&name);
+                    w.cur_fn = Some(name.to_string());
+                    w.out.push_str("<div class=\"footnote-definition\" id=\"");
+                    w.out.push_str(&escaped(&name));
+                    w.out.push_str("\"><sup class=\"footnote-definition-label\">");
+                    w.out.push_str(&n.to_string());
+                    w.out.push_str("</sup>");
+                }
+                Tag::Table(aligns) => {
+                    w.table_align = aligns;
+                    w.in_table_head = false;
+                    w.table_cell = 0;
+                    w.out.push_str("<div class=\"table-wrap\"><table>\n");
+                }
+                Tag::TableHead => {
+                    w.in_table_head = true;
+                    w.table_cell = 0;
+                    w.out.push_str("<thead><tr>\n");
+                }
+                Tag::TableRow => {
+                    w.table_cell = 0;
+                    w.out.push_str("<tr>\n");
+                }
+                Tag::TableCell => {
+                    let align = w.table_align.get(w.table_cell);
+                    if w.in_table_head {
+                        w.out.push_str("<th");
+                    } else {
+                        w.out.push_str("<td");
+                    }
+                    w.out.push_str(table_align_attr(align));
+                    w.out.push('>');
+                    w.table_cell += 1;
+                }
+                Tag::Emphasis => w.out.push_str("<em>"),
+                Tag::Strong => w.out.push_str("<strong>"),
+                Tag::Strikethrough => w.out.push_str("<del>"),
+                Tag::Superscript => w.out.push_str("<sup>"),
+                Tag::Subscript => w.out.push_str("<sub>"),
+                Tag::Link { dest_url, title, .. } => {
+                    w.out.push_str("<a href=\"");
+                    w.out.push_str(&escaped(&dest_url));
+                    if !title.is_empty() {
+                        w.out.push_str("\" title=\"");
+                        w.out.push_str(&escaped(&title));
+                    }
+                    w.out.push_str("\">");
+                }
+                Tag::Image { dest_url, title, .. } => {
+                    w.image = Some((dest_url.to_string(), title.to_string(), String::new()));
+                }
+                Tag::MetadataBlock(_)
+                | Tag::DefinitionList
+                | Tag::DefinitionListTitle
+                | Tag::DefinitionListDefinition => {}
+            },
+            Ev::End(end) => match end {
+                TagEnd::Paragraph => w.out.push_str("</p>\n"),
+                TagEnd::Heading(_) => {
+                    if let Some((lvl, id, text)) = w.in_heading.take() {
+                        w.out.push_str(&format!("</h{}>\n", lvl));
+                        let clean = text.split_whitespace().collect::<Vec<_>>().join(" ");
+                        w.outline.push(OutlineItem { level: lvl, id, text: clean });
+                    }
+                }
+                TagEnd::BlockQuote(_) => w.out.push_str("</blockquote>\n"),
+                TagEnd::CodeBlock => {}
+                TagEnd::HtmlBlock => {}
+                TagEnd::List(ordered) => {
+                    w.out.push_str(if ordered { "</ol>\n" } else { "</ul>\n" });
+                }
+                TagEnd::Item => {
+                    w.last_li_pos = None;
+                    w.out.push_str("</li>\n");
+                }
+                TagEnd::FootnoteDefinition => {
+                    if let Some(name) = w.cur_fn.take() {
+                        let id = escaped(&name);
+                        w.out.push_str("<a class=\"footnote-backref\" href=\"#fnref-");
+                        w.out.push_str(&id);
+                        w.out.push_str("\" role=\"doc-backlink\" aria-label=\"返回引用\" title=\"返回引用\">↩</a>");
+                    }
+                    w.out.push_str("</div>\n");
+                }
+                TagEnd::Table => w.out.push_str("</tbody></table></div>\n"),
+                TagEnd::TableHead => {
+                    w.out.push_str("</tr></thead>\n<tbody>\n");
+                    w.in_table_head = false;
+                    w.table_cell = 0;
+                }
+                TagEnd::TableRow => w.out.push_str("</tr>\n"),
+                TagEnd::TableCell => {
+                    w.out.push_str(if w.in_table_head { "</th>" } else { "</td>" });
+                }
+                TagEnd::Emphasis => w.out.push_str("</em>"),
+                TagEnd::Strong => w.out.push_str("</strong>"),
+                TagEnd::Strikethrough => w.out.push_str("</del>"),
+                TagEnd::Superscript => w.out.push_str("</sup>"),
+                TagEnd::Subscript => w.out.push_str("</sub>"),
+                TagEnd::Link => w.out.push_str("</a>"),
+                TagEnd::Image => {}
+                TagEnd::MetadataBlock(_)
+                | TagEnd::DefinitionList
+                | TagEnd::DefinitionListTitle
+                | TagEnd::DefinitionListDefinition => {}
+            },
+            Ev::Text(t) => {
+                if let Some((_, _, ref mut buf)) = w.in_heading {
+                    buf.push_str(&t);
+                }
+                escape_html(&t, &mut w.out);
+            }
+            Ev::Code(t) => {
+                if let Some((_, _, ref mut buf)) = w.in_heading {
+                    buf.push_str(&t);
+                }
+                w.out.push_str("<code>");
+                escape_html(&t, &mut w.out);
+                w.out.push_str("</code>");
+            }
+            Ev::InlineMath(t) => {
+                w.out.push_str("<code class=\"math\">");
+                escape_html(&t, &mut w.out);
+                w.out.push_str("</code>");
+            }
+            Ev::DisplayMath(t) => {
+                w.out.push_str("<div class=\"math math-display\">");
+                escape_html(&t, &mut w.out);
+                w.out.push_str("</div>");
+            }
+            Ev::Html(t) | Ev::InlineHtml(t) => w.out.push_str(&t),
+            Ev::FootnoteReference(name) => {
+                let n = w.footnote_number(&name);
+                w.out.push_str("<sup class=\"footnote-reference\"><a href=\"#");
+                w.out.push_str(&escaped(&name));
+                w.out.push_str("\" id=\"fnref-");
+                w.out.push_str(&escaped(&name));
+                w.out.push_str("\">");
+                w.out.push_str(&n.to_string());
+                w.out.push_str("</a></sup>");
+            }
+            Ev::SoftBreak => {
+                if let Some((_, _, ref mut buf)) = w.in_heading {
+                    buf.push(' ');
+                }
+                w.out.push('\n');
+            }
+            Ev::HardBreak => w.out.push_str("<br />\n"),
+            Ev::Rule => w.out.push_str("<hr />\n"),
+            Ev::TaskListMarker(checked) => {
+                if let Some(pos) = w.last_li_pos.take() {
+                    // "<li>" → "<li class="task-item">"
+                    w.out.insert_str(pos + 3, " class=\"task-item\"");
+                }
+                if checked {
+                    w.out.push_str("<input type=\"checkbox\" disabled checked />");
+                } else {
+                    w.out.push_str("<input type=\"checkbox\" disabled />");
+                }
+            }
+        }
+    }
+
+    RenderOutput {
+        html: w.out,
+        outline: w.outline,
+        words: count_words(text),
+    }
+}
+
+fn mtime_of(meta: &std::fs::Metadata) -> u64 {
+    meta.modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// Build a complete document JSON payload from in-memory markdown text.
+pub fn build_doc(
+    text: &str,
+    path: Option<String>,
+    name: String,
+    base_dir: Option<&Path>,
+    mtime: u64,
+) -> Doc {
+    let t0 = Instant::now();
+    let rendered = render_markdown(text, base_dir);
+    let bytes = text.len();
+    let words = rendered.words;
+    // PRD AC-R31: minutes = max(1, round(words / 400))
+    let minutes = if words == 0 { 0 } else { ((words as f64 / 400.0).round() as usize).max(1) };
+    let html = rendered.html;
+    let ms = (t0.elapsed().as_secs_f64() * 1000.0 * 10.0).round() / 10.0;
+    Doc {
+        path,
+        name,
+        html,
+        outline: rendered.outline,
+        stats: Stats { words, minutes, bytes },
+        ms,
+        mtime,
+    }
+}
+
+/// Render markdown text into a full document payload.
+pub fn render_doc(text: &str, base_dir: Option<&Path>, path_str: Option<String>, name: String, mtime: u64) -> Doc {
+    build_doc(text, path_str, name, base_dir, mtime)
+}
+
+pub fn now_unix() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+#[allow(dead_code)]
+pub fn file_mtime(path: &Path) -> u64 {
+    std::fs::metadata(path).map(|m| mtime_of(&m)).unwrap_or_else(|_| now_unix())
+}
+
+#[allow(dead_code)]
+pub fn modified_from_meta(path: &Path) -> Option<std::time::SystemTime> {
+    std::fs::metadata(path).ok().and_then(|m| m.modified().ok())
+}

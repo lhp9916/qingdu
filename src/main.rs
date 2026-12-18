@@ -1,0 +1,525 @@
+//! 清读 QingDu — 轻量本地 Markdown 阅读器（Rust 核心 + tao/wry 窗口壳）
+
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
+mod protocol;
+mod render;
+
+/// The statically linked WebView2 loader (MSVC object code) references the MSVC
+/// CRT stack-cookie symbols. Supply them so the GNU target can link it directly.
+#[cfg(target_env = "gnu")]
+#[allow(non_upper_case_globals, non_snake_case)]
+mod msvc_crt {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[no_mangle]
+    pub static __security_cookie: AtomicUsize = AtomicUsize::new(0x0000_2B99_2DDF_A232);
+
+    #[no_mangle]
+    pub unsafe extern "C" fn __security_check_cookie(cookie: usize) {
+        if cookie != __security_cookie.load(Ordering::Relaxed) {
+            std::process::abort();
+        }
+    }
+
+    /// Thread-safe function-local static guards (MSVC ABI): 0 = uninitialized,
+    /// -1 = this thread is running the initializer, 2 = initialized.
+    #[no_mangle]
+    pub unsafe extern "system" fn _Init_thread_header(guard: *mut i32) {
+        let g = *guard;
+        if g == 2 {
+            return;
+        }
+        *guard = -1;
+    }
+
+    #[no_mangle]
+    pub unsafe extern "system" fn _Init_thread_footer(guard: *mut i32) {
+        *guard = 2;
+    }
+
+    #[no_mangle]
+    pub static _Init_thread_epoch: i64 = 0;
+
+    /// MSVC operator new(size, std::nothrow_t const&): never throws.
+    #[export_name = "??2@YAPEAX_KAEBUnothrow_t@std@@@Z"]
+    pub unsafe extern "system" fn operator_new(size: usize, _nothrow: *const u8) -> *mut u8 {
+        let n = if size == 0 { 1 } else { size };
+        let layout = std::alloc::Layout::from_size_align_unchecked(n, 16);
+        std::alloc::alloc_zeroed(layout)
+    }
+
+    /// MSVC operator delete(void*, unsigned __int64).
+    #[export_name = "??3@YAXPEAX_K@Z"]
+    pub unsafe extern "system" fn operator_delete(ptr: *mut u8, size: usize) {
+        if !ptr.is_null() {
+            let n = if size == 0 { 1 } else { size };
+            let layout = std::alloc::Layout::from_size_align_unchecked(n, 16);
+            std::alloc::dealloc(ptr, layout);
+        }
+    }
+
+    #[export_name = "?nothrow@std@@3Unothrow_t@1@B"]
+    pub static std_nothrow: u8 = 0;
+}
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, UNIX_EPOCH};
+
+use notify::{Event as NotifyEvent, RecommendedWatcher, RecursiveMode, Watcher};
+use serde_json::{json, Value};
+use tao::dpi::LogicalSize;
+use tao::event::{Event, WindowEvent};
+use tao::event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy};
+use tao::window::{Window, WindowBuilder};
+use wry::{WebView, WebViewBuilder};
+
+const APP_TITLE: &str = "清读";
+const WINDOW_W: f64 = 1180.0;
+const WINDOW_H: f64 = 780.0;
+const MIN_W: f64 = 720.0;
+const MIN_H: f64 = 480.0;
+const DEBOUNCE_MS: u64 = 250;
+
+/// Shared state between the main thread, IPC handling and the protocol handler.
+pub struct AppState {
+    /// Current document JSON (see CONTRACT.md), or None when only the welcome page is shown.
+    pub current: Option<Value>,
+    /// One-shot render results keyed by reqId, taken by `/api/result/<reqId>`.
+    pub results: HashMap<String, Value>,
+    /// Absolute path of the document currently opened from disk.
+    pub current_path: Option<PathBuf>,
+    /// Active file watcher (kept alive here).
+    pub watcher: Option<RecommendedWatcher>,
+    /// Raw bytes of the last successfully rendered version of `current_path`.
+    pub last_bytes: Vec<u8>,
+}
+
+impl AppState {
+    fn new() -> Self {
+        AppState {
+            current: None,
+            results: HashMap::new(),
+            current_path: None,
+            watcher: None,
+            last_bytes: Vec::new(),
+        }
+    }
+}
+
+enum UserEvent {
+    /// Raw JSON string posted from the page via `window.ipc.postMessage`.
+    Ipc(String),
+    /// Debounced file-system change for the currently open document.
+    FileChanged,
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+
+    // Hidden helper for benchmarks / QA: `qingdu --bench file.md` renders once and prints stats.
+    if args.first().map(|a| a == "--bench").unwrap_or(false) {
+        run_bench(args.get(1).map(|s| s.as_str()));
+        return;
+    }
+
+    render::warmup();
+
+    let event_loop = EventLoopBuilder::<UserEvent>::with_user_event().build();
+    let proxy = event_loop.create_proxy();
+
+    let window = match WindowBuilder::new()
+        .with_title(APP_TITLE)
+        .with_inner_size(LogicalSize::new(WINDOW_W, WINDOW_H))
+        .with_min_inner_size(LogicalSize::new(MIN_W, MIN_H))
+        .build(&event_loop)
+    {
+        Ok(w) => w,
+        Err(e) => {
+            eprintln!("qingdu: failed to create window: {e}");
+            std::process::exit(1);
+        }
+    };
+
+    let state: Arc<Mutex<AppState>> = Arc::new(Mutex::new(AppState::new()));
+
+    // Optional initial file from the command line.
+    if let Some(arg) = args.iter().find(|a| !a.starts_with("--")) {
+        let p = PathBuf::from(arg);
+        if let Ok(name) = load_path_into_state(&p, &state) {
+            window.set_title(&format!("{} · {}", APP_TITLE, name));
+            if let Some(abs) = state.lock().map(|s| s.current_path.clone()).unwrap_or(None) {
+                restart_watch(&abs, &state, proxy.clone());
+            }
+        } else {
+            eprintln!("qingdu: cannot open {}", p.display());
+        }
+    }
+
+    let proto_state = state.clone();
+    let ipc_proxy = proxy.clone();
+    let webview = match WebViewBuilder::new()
+        .with_url("http://qingdu.localhost/")
+        .with_background_color((250, 250, 250, 255))
+        .with_custom_protocol("qingdu".to_string(), move |_id, req| {
+            protocol::handle(&req, &proto_state)
+        })
+        .with_ipc_handler(move |req: wry::http::Request<String>| {
+            let _ = ipc_proxy.send_event(UserEvent::Ipc(req.body().clone()));
+        })
+        .build(&window)
+    {
+        Ok(w) => w,
+        Err(e) => {
+            eprintln!("qingdu: failed to create webview: {e}");
+            std::process::exit(1);
+        }
+    };
+
+    let window = Some(window);
+    let webview = Some(webview);
+
+    event_loop.run(move |event, _elwt, control_flow| {
+        *control_flow = ControlFlow::Wait;
+        match event {
+            Event::WindowEvent {
+                event: WindowEvent::CloseRequested,
+                ..
+            } => {
+                *control_flow = ControlFlow::Exit;
+            }
+            Event::UserEvent(UserEvent::Ipc(raw)) => {
+                if let (Some(win), Some(wv)) = (window.as_ref(), webview.as_ref()) {
+                    if handle_ipc(&raw, &state, wv, win, &proxy) {
+                        *control_flow = ControlFlow::Exit;
+                    }
+                }
+            }
+            Event::UserEvent(UserEvent::FileChanged) => {
+                let path = {
+                    let st = match state.lock() {
+                        Ok(g) => g,
+                        Err(p) => p.into_inner(),
+                    };
+                    st.current_path.clone()
+                };
+                if let Some(path) = path {
+                    if refresh_from_disk(&path, &state) {
+                        if let Some(wv) = webview.as_ref() {
+                            notify(wv, json!({ "type": "current" }));
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    });
+}
+
+fn run_bench(file: Option<&str>) {
+    let Some(file) = file else {
+        eprintln!("usage: qingdu --bench <file.md>");
+        std::process::exit(2);
+    };
+    let path = PathBuf::from(file);
+    let text = match std::fs::read(&path) {
+        Ok(b) => String::from_utf8_lossy(&b).into_owned(),
+        Err(e) => {
+            eprintln!("qingdu: cannot read {}: {e}", path.display());
+            std::process::exit(1);
+        }
+    };
+    render::warmup();
+    render::HL_NANOS.store(0, std::sync::atomic::Ordering::Relaxed);
+    render::HL_BLOCKS.store(0, std::sync::atomic::Ordering::Relaxed);
+    render::HL_CHARS.store(0, std::sync::atomic::Ordering::Relaxed);
+    let base = path.parent().map(|p| p.to_path_buf());
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let doc = render::render_doc(&text, base.as_deref(), Some(path.to_string_lossy().into_owned()), name.clone(), 0);
+    let cold_hl = (render::HL_NANOS.load(std::sync::atomic::Ordering::Relaxed) as f64) / 1e6;
+    let cold_blocks = render::HL_BLOCKS.load(std::sync::atomic::Ordering::Relaxed);
+    let cold_chars = render::HL_CHARS.load(std::sync::atomic::Ordering::Relaxed);
+    let warm = render::render_doc(&text, base.as_deref(), Some(path.to_string_lossy().into_owned()), name, 0);
+    println!(
+        "{}",
+        json!({
+            "ms": doc.ms,
+            "warm_ms": warm.ms,
+            "bytes": doc.stats.bytes,
+            "words": doc.stats.words,
+            "outline": doc.outline.len(),
+            "html_bytes": doc.html.len(),
+            "hl_ms": cold_hl,
+            "hl_blocks": cold_blocks,
+            "hl_chars": cold_chars,
+        })
+    );
+}
+
+/// Read + render a file and store it as the current document. Returns the display name.
+fn load_path_into_state(path: &Path, state: &Arc<Mutex<AppState>>) -> Result<String, String> {
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map_err(|e| e.to_string())?
+            .join(path)
+    };
+    let bytes = std::fs::read(&abs).map_err(|e| e.to_string())?;
+    // A 0-byte read while a document from the same path is already shown usually
+    // means an editor is mid-save (truncate-then-write). Keep the previous content
+    // instead of flashing an empty page.
+    if bytes.is_empty() {
+        if let Ok(st) = state.lock() {
+            if st.current.is_some() && st.current_path.as_deref() == Some(abs.as_path()) {
+                return Err("empty read: keeping previous content".to_string());
+            }
+        }
+    }
+    let text = String::from_utf8_lossy(&bytes).into_owned();
+    let mtime = std::fs::metadata(&abs)
+        .ok()
+        .and_then(|m| m.modified().ok())
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_secs())
+        .unwrap_or_else(render::now_unix);
+    let name = abs
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "未命名.md".to_string());
+    let base_dir = abs.parent().map(|p| p.to_path_buf());
+    let doc = render::render_doc(
+        &text,
+        base_dir.as_deref(),
+        Some(abs.to_string_lossy().into_owned()),
+        name.clone(),
+        mtime,
+    );
+    let value = serde_json::to_value(&doc).map_err(|e| e.to_string())?;
+    let mut st = match state.lock() {
+        Ok(g) => g,
+        Err(p) => p.into_inner(),
+    };
+    st.current = Some(value);
+    st.current_path = Some(abs);
+    st.last_bytes = bytes;
+    Ok(name)
+}
+
+/// Re-read the current file after a change. Returns false (and keeps the page
+/// untouched) when the read failed, came back empty, or the bytes are unchanged.
+fn refresh_from_disk(path: &Path, state: &Arc<Mutex<AppState>>) -> bool {
+    let bytes = match std::fs::read(path) {
+        Ok(b) if !b.is_empty() => b,
+        _ => return false,
+    };
+    let unchanged = state
+        .lock()
+        .map(|s| s.last_bytes == bytes)
+        .unwrap_or(false);
+    if unchanged {
+        return false;
+    }
+    load_path_into_state(path, state).is_ok()
+}
+
+/// (Re)start watching the parent directory of `file`; events are debounced 250ms.
+fn restart_watch(file: &Path, state: &Arc<Mutex<AppState>>, proxy: EventLoopProxy<UserEvent>) {
+    if let Ok(mut g) = state.lock() {
+        g.watcher = None; // drop the old watcher → its worker thread exits
+    }
+    let dir = match file.parent() {
+        Some(d) if !d.as_os_str().is_empty() => d.to_path_buf(),
+        _ => PathBuf::from("."),
+    };
+    let target = file
+        .file_name()
+        .map(|n| n.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+    if target.is_empty() {
+        return;
+    }
+
+    let (tx, rx) = mpsc::channel::<()>();
+    let watcher = notify::recommended_watcher(move |res: notify::Result<NotifyEvent>| {
+        if let Ok(ev) = res {
+            let hit = ev.paths.is_empty()
+                || ev.paths.iter().any(|p| {
+                    p.file_name()
+                        .map(|n| n.to_string_lossy().to_ascii_lowercase() == target)
+                        .unwrap_or(false)
+                });
+            if hit {
+                let _ = tx.send(());
+            }
+        }
+    });
+    let mut watcher = match watcher {
+        Ok(w) => w,
+        Err(_) => return,
+    };
+    if watcher.watch(&dir, RecursiveMode::NonRecursive).is_err() {
+        return;
+    }
+
+    // Debounce worker: wait for 250ms of quiet after the first event, then notify the loop.
+    std::thread::spawn(move || {
+        while rx.recv().is_ok() {
+            loop {
+                match rx.recv_timeout(Duration::from_millis(DEBOUNCE_MS)) {
+                    Ok(_) => continue,
+                    Err(mpsc::RecvTimeoutError::Timeout) => break,
+                    Err(mpsc::RecvTimeoutError::Disconnected) => return,
+                }
+            }
+            if proxy.send_event(UserEvent::FileChanged).is_err() {
+                return;
+            }
+        }
+    });
+
+    if let Ok(mut g) = state.lock() {
+        g.watcher = Some(watcher);
+    }
+}
+
+fn notify(webview: &WebView, payload: Value) {
+    let js = format!("window.__qingdu && window.__qingdu({});", payload);
+    let _ = webview.evaluate_script(&js);
+}
+
+/// Handle one IPC message from the page. Returns `true` when the app should exit.
+fn handle_ipc(
+    raw: &str,
+    state: &Arc<Mutex<AppState>>,
+    webview: &WebView,
+    window: &Window,
+    proxy: &EventLoopProxy<UserEvent>,
+) -> bool {
+    let msg: Value = match serde_json::from_str(raw) {
+        Ok(v) => v,
+        Err(_) => return false,
+    };
+    let ty = msg.get("type").and_then(|v| v.as_str()).unwrap_or("");
+    match ty {
+        "ready" => {
+            let has = state
+                .lock()
+                .map(|s| s.current.is_some())
+                .unwrap_or(false);
+            if has {
+                notify(webview, json!({ "type": "current" }));
+            }
+            false
+        }
+        "open" => {
+            let mut dlg = rfd::FileDialog::new()
+                .set_title("打开 Markdown 文件")
+                .add_filter("Markdown", &["md", "markdown", "txt"])
+                .add_filter("所有文件", &["*"]);
+            let dir = state
+                .lock()
+                .ok()
+                .and_then(|s| s.current_path.as_ref().and_then(|p| p.parent().map(|d| d.to_path_buf())));
+            if let Some(d) = dir {
+                dlg = dlg.set_directory(d);
+            }
+            match dlg.pick_file() {
+                Some(picked) => match load_path_into_state(&picked, state) {
+                    Ok(name) => {
+                        window.set_title(&format!("{} · {}", APP_TITLE, name));
+                        let abs = state.lock().ok().and_then(|s| s.current_path.clone());
+                        if let Some(abs) = abs {
+                            restart_watch(&abs, state, proxy.clone());
+                        }
+                        notify(webview, json!({ "type": "current" }));
+                    }
+                    Err(_) => notify(webview, json!({ "type": "noop" })),
+                },
+                None => notify(webview, json!({ "type": "noop" })),
+            }
+            false
+        }
+        "reload" => {
+            let path = state.lock().ok().and_then(|s| s.current_path.clone());
+            match path {
+                Some(p) => {
+                    // Explicit reload: re-read if the bytes changed; on an unchanged,
+                    // empty or failed read keep what is stored and re-sync the page
+                    // (it may currently be showing a dropped/temporary document).
+                    let changed = refresh_from_disk(&p, state);
+                    let has_current = state.lock().map(|s| s.current.is_some()).unwrap_or(false);
+                    if changed || has_current {
+                        notify(webview, json!({ "type": "current" }));
+                    } else {
+                        notify(webview, json!({ "type": "noop" }));
+                    }
+                }
+                None => {
+                    let has = state.lock().map(|s| s.current.is_some()).unwrap_or(false);
+                    if has {
+                        notify(webview, json!({ "type": "current" }));
+                    } else {
+                        notify(webview, json!({ "type": "noop" }));
+                    }
+                }
+            }
+            false
+        }
+        "render" => {
+            let req_id = msg.get("reqId").cloned().unwrap_or(Value::String("0".to_string()));
+            let req_key = match &req_id {
+                Value::String(s) => s.clone(),
+                other => other.to_string(),
+            };
+            let text = msg.get("text").and_then(|v| v.as_str()).unwrap_or("");
+            let base_dir = msg
+                .get("baseDir")
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from);
+            let name = msg
+                .get("name")
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .unwrap_or("未命名.md")
+                .to_string();
+            let doc = render::build_doc(
+                text,
+                None,
+                name,
+                base_dir.as_deref(),
+                render::now_unix(),
+            );
+            if let Ok(value) = serde_json::to_value(&doc) {
+                if let Ok(mut st) = state.lock() {
+                    if st.results.len() >= 64 {
+                        st.results.clear();
+                    }
+                    st.results.insert(req_key, value);
+                }
+            }
+            notify(webview, json!({ "type": "render-done", "reqId": req_id }));
+            false
+        }
+        "set-title" => {
+            let name = msg.get("name").and_then(|v| v.as_str()).unwrap_or("").trim();
+            if name.is_empty() {
+                window.set_title(APP_TITLE);
+            } else {
+                window.set_title(&format!("{} · {}", APP_TITLE, name));
+            }
+            false
+        }
+        "quit" | "close" => true,
+        _ => false,
+    }
+}

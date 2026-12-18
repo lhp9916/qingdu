@@ -1,0 +1,35 @@
+# 清读 QingDu
+
+轻量、快速、安静的本地 Markdown 阅读器。Rust + tao/wry（WebView2），单 exe，无外部依赖。
+
+- 左侧大纲：随滚动高亮当前章节，点击平滑定位，`Ctrl+B` 折叠
+- Typora 级排版：16px 基准、1.75 行高、浅色 / 深色 / 自动三主题
+- 代码高亮（syntect，深浅双配色，对比度有保障）+ 一键复制
+- GFM：表格、任务列表、脚注（带回链）、删除线、相对路径图片
+- 文件被外部保存时自动刷新并保持滚动位置；0 字节/未变化不闪屏
+- 快捷键：`Ctrl+O` 打开，`Ctrl+R` 重载，`Ctrl+B` 折叠大纲，`Ctrl+=` / `Ctrl+-` / `Ctrl+0` 调字号
+
+## 下载安装
+
+到 [Releases](https://github.com/lhp9916/qingdu/releases) 下载：
+
+- **QingDu-Setup-*-win-x64.exe** — 安装版（可选桌面快捷方式、.md 文件关联，自带卸载器）
+- **QingDu-Portable-*-win-x64.zip** — 便携版，解压即用
+
+系统要求：Windows 10 1809+ / Windows 11 x64，已安装 WebView2 Runtime（Win11 及新版 Win10 自带；装过 Edge 的机器一般都有）。
+
+## 从源码构建
+
+```bash
+cargo build --release
+./target/release/qingdu.exe samples/demo.md
+```
+
+也可以直接 `qingdu.exe --bench file.md` 看渲染耗时 JSON。
+
+## 文档与测试
+
+- [docs/PRD.md](docs/PRD.md) — 需求与量化验收标准
+- [docs/QA.md](docs/QA.md) — 实测报告（55 项自动化交互）
+- [docs/CONTRACT.md](docs/CONTRACT.md) — 前后端接口契约
+- `tests/qa_live.py` — CDP 实测脚本（`python tests/qa_live.py <debug-port>`）

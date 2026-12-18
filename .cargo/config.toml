@@ -1,0 +1,5 @@
+# The toolchain is x86_64-pc-windows-gnu, but the gcc on PATH here (MinGW 8.1 sjlj)
+# cannot link Rust's SEH unwinder. rust-lld ships with the toolchain and links fine,
+# so use it for every crate (incl. build scripts and proc-macros).
+[target.x86_64-pc-windows-gnu]
+linker = "rust-lld"

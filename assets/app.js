@@ -1,0 +1,889 @@
+/* ============================================================
+ * 清读 QingDu — 前端阅读界面逻辑
+ * 协议与 IPC 约定见 docs/CONTRACT.md
+ * ============================================================ */
+(function () {
+  'use strict';
+
+  /* ---------- 常量 ---------- */
+  var STORE_THEME = 'qingdu.theme';
+  var STORE_FONT = 'qingdu.fontSize';
+  var STORE_OUTLINE = 'qingdu.outline';
+  var FONT_DEFAULT = 16;
+  var FONT_MIN = 12;
+  var FONT_MAX = 24;
+  var THEME_CYCLE = ['light', 'dark', 'auto'];
+  var THEME_LABEL = { light: '浅色', dark: '深色', auto: '自动' };
+  var SPY_OFFSET = 80;      // 视口顶部往下这个距离内算“当前章节”
+  var SCROLL_ANCHOR = 24;   // 点击大纲后标题停留的视口位置
+  var COPY_RESET_MS = 1200;
+  var TEXT_EXT_RE = /\.(md|markdown|mdown|mkd|mkdn|mdwn|txt)$/i;
+  var MAX_DROP_BYTES = 32 * 1024 * 1024;
+
+  var REDUCE_MOTION = false;
+  try {
+    REDUCE_MOTION = !!(window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches);
+  } catch (err) {}
+
+  var ICONS = {
+    light: '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M4.93 19.07l1.41-1.41M17.66 6.34l1.41-1.41"/></svg>',
+    dark: '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z"/></svg>',
+    auto: '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="9"/><path d="M12 3a9 9 0 0 1 0 18z" fill="currentColor" stroke="none"/></svg>'
+  };
+
+  /* ---------- 状态 ---------- */
+  var state = {
+    doc: null,
+    theme: 'light',
+    fontSize: FONT_DEFAULT,
+    collapsed: false,
+    outlineItems: [],
+    spyPairs: [],
+    activeId: null,
+    spyLockUntil: 0,
+    scrollSeq: 0,
+    reqSeq: 0,
+    loadSeq: 0,
+    syntaxCache: Object.create(null),
+    toastTimer: 0,
+    dragDepth: 0,
+    rafPending: false
+  };
+
+  var darkMq = null;
+  try {
+    darkMq = window.matchMedia ? window.matchMedia('(prefers-color-scheme: dark)') : null;
+  } catch (err) {}
+
+  function $(id) { return document.getElementById(id); }
+  function warn() {
+    if (window.console && console.warn) {
+      try { console.warn.apply(console, arguments); } catch (err) {}
+    }
+  }
+
+  /* ============================================================
+   * IPC（JS → Rust）
+   * ============================================================ */
+  function ipc(msg) {
+    try {
+      if (window.ipc && typeof window.ipc.postMessage === 'function') {
+        window.ipc.postMessage(JSON.stringify(msg));
+        return true;
+      }
+    } catch (err) {
+      warn('[qingdu] ipc failed', err);
+    }
+    return false;
+  }
+
+  /* ============================================================
+   * 与 Rust 的通信回调（由 window.__qingdu 调用）
+   * ============================================================ */
+  function handleMessage(msg) {
+    if (!msg || typeof msg !== 'object') return;
+    var type = msg.type;
+    if (type === 'current') return loadCurrent();
+    if (type === 'render-done') return loadResult(msg.reqId);
+    if (type === 'noop') return; // 取消打开 / 无可重载内容：静默忽略
+  }
+
+  function loadCurrent() {
+    var seq = ++state.loadSeq;
+    return fetch('/api/current', { cache: 'no-store' })
+      .then(function (res) {
+        if (!res.ok) throw new Error('HTTP ' + res.status);
+        return res.json();
+      })
+      .then(function (doc) {
+        if (seq !== state.loadSeq) return;
+        if (!doc || typeof doc !== 'object' || typeof doc.html !== 'string') {
+          // /api/current 返回 null：当前没有文档
+          if (!state.doc) showWelcome();
+          return;
+        }
+        renderDoc(doc);
+      })
+      .catch(function (err) {
+        warn('[qingdu] load current failed', err);
+        if (!state.doc) showWelcome();
+      });
+  }
+
+  function loadResult(reqId) {
+    if (reqId === undefined || reqId === null || reqId === '') return;
+    return fetch('/api/result/' + encodeURIComponent(String(reqId)), { cache: 'no-store' })
+      .then(function (res) {
+        if (!res.ok) throw new Error('HTTP ' + res.status);
+        return res.json();
+      })
+      .then(function (doc) {
+        if (!doc || typeof doc !== 'object' || typeof doc.html !== 'string') return;
+        renderDoc(doc);
+      })
+      .catch(function (err) {
+        warn('[qingdu] load result failed', err);
+      });
+  }
+
+  /* ============================================================
+   * 渲染文档
+   * ============================================================ */
+  function renderDoc(doc) {
+    var prev = state.doc;
+    var samePath = !!(prev && prev.path && doc.path && prev.path === doc.path);
+    var keepScroll = samePath ? (window.scrollY || document.documentElement.scrollTop || 0) : 0;
+
+    state.doc = doc;
+    document.body.classList.remove('booting');
+    document.body.classList.add('has-doc');
+
+    var content = $('content');
+    if (!content) return;
+    state.activeId = null;
+
+    var html = typeof doc.html === 'string' ? doc.html : '';
+    content.innerHTML = html;
+    if (!hasVisibleContent(content)) {
+      content.innerHTML = '<div class="doc-empty">这个文档还没有内容</div>';
+    }
+
+    // 图片：加载 / 失败后更新状态并重算滚动高亮
+    var imgs = content.querySelectorAll('img');
+    for (var i = 0; i < imgs.length; i++) {
+      (function (img) {
+        img.decoding = 'async';
+        img.addEventListener('error', function () { img.classList.add('img-broken'); });
+        if (!img.complete) {
+          img.addEventListener('load', function () { scheduleScrollUI(); }, { once: true });
+        }
+      })(imgs[i]);
+    }
+
+    buildOutline(Array.isArray(doc.outline) ? doc.outline : []);
+    renderFooter(doc);
+
+    var outlineScroller = $('outline-scroll');
+    if (outlineScroller && !samePath) outlineScroller.scrollTop = 0;
+
+    if (keepScroll > 0) {
+      requestAnimationFrame(function () {
+        var max = Math.max(0, document.documentElement.scrollHeight - window.innerHeight);
+        window.scrollTo(0, Math.min(keepScroll, max));
+        scheduleScrollUI();
+      });
+    } else if (window.scrollY || window.pageYOffset) {
+      window.scrollTo(0, 0);
+    }
+
+    scheduleScrollUI();
+    // 布局可能因字体 / 图片迟到而变化，稍后再校准一次
+    setTimeout(scheduleScrollUI, 90);
+  }
+
+  function hasVisibleContent(root) {
+    var text = (root.textContent || '').replace(/\s+/g, '');
+    if (text) return true;
+    return !!root.querySelector('img,hr,table,pre,input,video,canvas,iframe,svg');
+  }
+
+  function renderFooter(doc) {
+    var foot = $('doc-footer');
+    if (!foot) return;
+    while (foot.firstChild) foot.removeChild(foot.firstChild);
+    var stats = (doc.stats && typeof doc.stats === 'object') ? doc.stats : {};
+    var words = toNum(stats.words);
+    var minutes = toNum(stats.minutes);
+    var bytes = toNum(stats.bytes);
+    var ms = toNum(doc.ms);
+
+    var left = document.createElement('span');
+    left.className = 'doc-meta';
+
+    var nameSpan = document.createElement('span');
+    nameSpan.className = 'doc-meta-name';
+    nameSpan.textContent = doc.name ? String(doc.name) : '未命名文档';
+    left.appendChild(nameSpan);
+
+    var parts = [];
+    if (words > 0) parts.push(formatInt(words) + ' 字');
+    if (minutes > 0) parts.push('约 ' + minutes + ' 分钟');
+    if (bytes > 0) parts.push(formatBytes(bytes));
+    for (var i = 0; i < parts.length; i++) {
+      var s = document.createElement('span');
+      s.className = 'doc-meta-item';
+      s.textContent = parts[i];
+      left.appendChild(s);
+    }
+
+    var right = document.createElement('span');
+    right.className = 'doc-meta doc-meta-right';
+    if (ms > 0) right.textContent = '渲染 ' + ms + ' ms';
+
+    foot.appendChild(left);
+    if (right.textContent) foot.appendChild(right);
+    foot.hidden = false;
+    if (doc.path) foot.title = String(doc.path);
+    else foot.removeAttribute('title');
+  }
+
+  function toNum(v) {
+    var n = Number(v);
+    return isFinite(n) && n > 0 ? n : 0;
+  }
+  function formatInt(n) {
+    try { return Math.round(n).toLocaleString('en-US'); } catch (err) { return String(Math.round(n)); }
+  }
+  function formatBytes(n) {
+    if (n < 1024) return Math.round(n) + ' B';
+    if (n < 1024 * 1024) return (n / 1024).toFixed(1) + ' KB';
+    return (n / (1024 * 1024)).toFixed(2) + ' MB';
+  }
+
+  function showWelcome() {
+    state.doc = null;
+    state.outlineItems = [];
+    state.spyPairs = [];
+    state.activeId = null;
+    document.body.classList.remove('has-doc');
+    document.body.classList.remove('booting');
+    var content = $('content');
+    if (content) content.textContent = '';
+    var foot = $('doc-footer');
+    if (foot) { foot.hidden = true; foot.textContent = ''; }
+    buildOutline([]);
+    if (window.scrollY || window.pageYOffset) window.scrollTo(0, 0);
+    scheduleScrollUI();
+  }
+
+  /* ============================================================
+   * 大纲
+   * ============================================================ */
+  function buildOutline(outline) {
+    var list = $('outline-list');
+    if (!list) return;
+    var frag = document.createDocumentFragment();
+    var items = [];
+    var pairs = [];
+    var seen = Object.create(null);
+
+    for (var i = 0; i < outline.length; i++) {
+      var h = outline[i];
+      if (!h || typeof h !== 'object') continue;
+      var id = h.id === undefined || h.id === null ? '' : String(h.id);
+      if (!id || seen[id]) continue;
+      seen[id] = true;
+      var level = Math.min(6, Math.max(1, parseInt(h.level, 10) || 1));
+      var text = h.text === undefined || h.text === null ? '' : String(h.text).trim();
+      var a = document.createElement('a');
+      a.className = 'outline-item';
+      a.dataset.id = id;
+      a.dataset.level = String(level);
+      a.href = '#' + encodeURIComponent(id);
+      a.textContent = text || '未命名标题';
+      a.title = text || '未命名标题';
+      frag.appendChild(a);
+      items.push(a);
+      var node = document.getElementById(id);
+      if (node) pairs.push({ id: id, item: a, node: node });
+    }
+
+    // 按文档顺序排序，保证 scroll-spy 的二分查找成立
+    if (pairs.length > 1) {
+      pairs.sort(function (p, q) {
+        if (p.node === q.node) return 0;
+        var rel = p.node.compareDocumentPosition(q.node);
+        if (rel & 4) return -1;   // DOCUMENT_POSITION_FOLLOWING
+        if (rel & 2) return 1;    // DOCUMENT_POSITION_PRECEDING
+        return 0;
+      });
+    }
+
+    while (list.firstChild) list.removeChild(list.firstChild);
+    list.appendChild(frag);
+
+    state.outlineItems = items;
+    state.spyPairs = pairs;
+    var empty = $('outline-empty');
+    if (empty) empty.hidden = items.length > 0;
+  }
+
+  function setActive(id) {
+    if (state.activeId === id) return;
+    state.activeId = id;
+    var activeEl = null;
+    var items = state.outlineItems;
+    for (var i = 0; i < items.length; i++) {
+      var on = items[i].dataset.id === id;
+      if (on) {
+        items[i].classList.add('active');
+        activeEl = items[i];
+      } else if (items[i].classList.contains('active')) {
+        items[i].classList.remove('active');
+      }
+    }
+    if (activeEl) revealInOutline(activeEl);
+  }
+
+  function revealInOutline(item) {
+    var scroller = $('outline-scroll');
+    if (!scroller) return;
+    var top = item.offsetTop;
+    var bottom = top + item.offsetHeight;
+    var viewTop = scroller.scrollTop;
+    var viewBottom = viewTop + scroller.clientHeight;
+    var pad = 18;
+    if (top < viewTop + pad) scroller.scrollTop = Math.max(0, top - pad);
+    else if (bottom > viewBottom - pad) scroller.scrollTop = bottom - scroller.clientHeight + pad;
+  }
+
+  function updateSpy() {
+    var pairs = state.spyPairs;
+    if (!pairs.length) {
+      setActive(null);
+      return;
+    }
+    if (state.spyLockUntil) {
+      if (performance.now() < state.spyLockUntil) return;
+      state.spyLockUntil = 0;
+    }
+    var idx = -1;
+    var lo = 0;
+    var hi = pairs.length - 1;
+    while (lo <= hi) {
+      var mid = (lo + hi) >> 1;
+      var topPos = pairs[mid].node.getBoundingClientRect().top;
+      if (topPos <= SPY_OFFSET) {
+        idx = mid;
+        lo = mid + 1;
+      } else {
+        hi = mid - 1;
+      }
+    }
+    if (idx < 0) idx = 0;
+    setActive(pairs[idx].id);
+  }
+
+  var scrollAnim = 0;
+
+  function easeInOutCubic(t) {
+    return t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2;
+  }
+
+  function stopScrollAnim() {
+    if (scrollAnim) {
+      cancelAnimationFrame(scrollAnim);
+      scrollAnim = 0;
+      state.scrollSeq++;
+    }
+  }
+
+  function animateScrollTo(targetY, duration, done) {
+    stopScrollAnim();
+    var startY = window.scrollY || document.documentElement.scrollTop || 0;
+    var max = Math.max(0, document.documentElement.scrollHeight - window.innerHeight);
+    var to = Math.min(max, Math.max(0, targetY));
+    if (duration <= 0 || Math.abs(to - startY) < 1) {
+      window.scrollTo(0, to);
+      if (done) done();
+      return;
+    }
+    var token = state.scrollSeq;
+    var t0 = performance.now();
+    function step(now) {
+      if (token !== state.scrollSeq) { scrollAnim = 0; return; }
+      var p = Math.min(1, (now - t0) / duration);
+      window.scrollTo(0, Math.round((startY + (to - startY) * easeInOutCubic(p)) * 100) / 100);
+      if (p < 1) {
+        scrollAnim = requestAnimationFrame(step);
+      } else {
+        scrollAnim = 0;
+        if (done) done();
+      }
+    }
+    scrollAnim = requestAnimationFrame(step);
+  }
+
+  function scrollToHeading(id, smooth) {
+    if (!id) return;
+    var node = document.getElementById(id);
+    if (!node) return;
+    var y = Math.max(0, node.getBoundingClientRect().top + (window.scrollY || 0) - SCROLL_ANCHOR);
+    var doAnim = smooth !== false && !REDUCE_MOTION;
+    var token = ++state.scrollSeq;
+    state.activeId = null;
+    setActive(id);
+    state.spyLockUntil = performance.now() + (doAnim ? 700 : 0);
+    animateScrollTo(y, doAnim ? 420 : 0, function () {
+      if (state.scrollSeq !== token) return;
+      state.spyLockUntil = 0;
+      scheduleScrollUI();
+    });
+  }
+
+  function setOutlineCollapsed(collapsed, persist) {
+    state.collapsed = !!collapsed;
+    document.body.classList.toggle('outline-collapsed', state.collapsed);
+    if (persist) {
+      try { localStorage.setItem(STORE_OUTLINE, state.collapsed ? 'collapsed' : 'open'); } catch (err) {}
+    }
+    scheduleScrollUI();
+    setTimeout(scheduleScrollUI, 280);
+  }
+
+  function toggleOutline() {
+    if (!document.body.classList.contains('has-doc')) return;
+    setOutlineCollapsed(!state.collapsed, true);
+  }
+
+  /* ============================================================
+   * 滚动进度 / 返回顶部 / scroll-spy 调度
+   * ============================================================ */
+  function scheduleScrollUI() {
+    if (state.rafPending) return;
+    state.rafPending = true;
+    requestAnimationFrame(function () {
+      state.rafPending = false;
+      updateScrollUI();
+    });
+  }
+
+  function updateScrollUI() {
+    var docEl = document.documentElement;
+    var hasDoc = document.body.classList.contains('has-doc');
+    var y = window.scrollY || docEl.scrollTop || 0;
+    var max = Math.max(1, docEl.scrollHeight - window.innerHeight);
+    var p = hasDoc ? Math.min(1, Math.max(0, y / max)) : 0;
+
+    var bar = $('progress');
+    if (bar) bar.style.transform = 'scaleX(' + p.toFixed(4) + ')';
+
+    var toTop = $('to-top');
+    if (toTop) toTop.classList.toggle('show', hasDoc && y > 400);
+
+    if (hasDoc) updateSpy();
+  }
+
+  /* ============================================================
+   * 主题
+   * ============================================================ */
+  function resolveTheme(pref) {
+    if (pref === 'auto') return (darkMq && darkMq.matches) ? 'dark' : 'light';
+    return pref === 'dark' ? 'dark' : 'light';
+  }
+
+  function applyTheme(pref, persist) {
+    if (THEME_CYCLE.indexOf(pref) < 0) pref = 'light';
+    state.theme = pref;
+    var eff = resolveTheme(pref);
+    document.documentElement.setAttribute('data-theme', eff);
+    document.documentElement.style.colorScheme = eff;
+    if (persist) {
+      try { localStorage.setItem(STORE_THEME, pref); } catch (err) {}
+    }
+    var label = $('theme-label');
+    if (label) label.textContent = THEME_LABEL[pref];
+    var icon = $('theme-icon');
+    if (icon) icon.innerHTML = ICONS[pref];
+    var btn = $('btn-theme');
+    if (btn) {
+      btn.setAttribute('title', '当前主题：' + THEME_LABEL[pref] + '，点击切换（浅色 / 深色 / 自动）');
+      btn.setAttribute('aria-label', '切换主题，当前：' + THEME_LABEL[pref]);
+    }
+    loadSyntaxCss(eff);
+  }
+
+  function cycleTheme() {
+    var idx = THEME_CYCLE.indexOf(state.theme);
+    applyTheme(THEME_CYCLE[(idx + 1) % THEME_CYCLE.length], true);
+  }
+
+  function loadSyntaxCss(mode) {
+    var styleEl = $('syntax-css');
+    if (!styleEl) return;
+    if (state.syntaxCache[mode]) {
+      styleEl.textContent = state.syntaxCache[mode];
+      return;
+    }
+    fetch('/api/syntax.css?mode=' + encodeURIComponent(mode), { cache: 'no-store' })
+      .then(function (res) {
+        if (!res.ok) throw new Error('HTTP ' + res.status);
+        return res.text();
+      })
+      .then(function (css) {
+        state.syntaxCache[mode] = css;
+        // 仅当页面此刻仍处于该配色时才应用（防止快速切换时旧响应覆盖新主题）
+        if (resolveTheme(state.theme) === mode) {
+          var cur = $('syntax-css');
+          if (cur) cur.textContent = css;
+        }
+      })
+      .catch(function (err) {
+        warn('[qingdu] syntax css failed', err);
+      });
+  }
+
+  /* ============================================================
+   * 字号
+   * ============================================================ */
+  function applyFont(px, persist) {
+    var n = Math.round(Number(px));
+    if (!isFinite(n)) n = FONT_DEFAULT;
+    n = Math.min(FONT_MAX, Math.max(FONT_MIN, n));
+    state.fontSize = n;
+    document.documentElement.style.setProperty('--reading-size', n + 'px');
+    if (persist) {
+      try { localStorage.setItem(STORE_FONT, String(n)); } catch (err) {}
+    }
+    var dec = $('btn-font-dec');
+    var inc = $('btn-font-inc');
+    if (dec) dec.disabled = n <= FONT_MIN;
+    if (inc) inc.disabled = n >= FONT_MAX;
+    scheduleScrollUI();
+  }
+
+  /* ============================================================
+   * 复制代码
+   * ============================================================ */
+  function copyText(text) {
+    // execCommand first: synchronous, works from the click gesture and never
+    // triggers WebView2's clipboard permission prompt. Fall back to the async
+    // Clipboard API when that fails (capped so a pending prompt can't hang the UI).
+    if (legacyCopy(text)) return Promise.resolve(true);
+    if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+      return new Promise(function (resolve) {
+        var settled = false;
+        var timer = setTimeout(function () { if (!settled) { settled = true; resolve(false); } }, 400);
+        navigator.clipboard.writeText(text).then(
+          function () { if (!settled) { settled = true; clearTimeout(timer); resolve(true); } },
+          function () { if (!settled) { settled = true; clearTimeout(timer); resolve(false); } }
+        );
+      });
+    }
+    return Promise.resolve(false);
+  }
+
+  function legacyCopy(text) {
+    try {
+      var ta = document.createElement('textarea');
+      ta.value = text;
+      ta.setAttribute('readonly', 'readonly');
+      ta.style.cssText = 'position:fixed;top:0;left:-9999px;width:1px;height:1px;opacity:0;';
+      document.body.appendChild(ta);
+      var prevFocus = document.activeElement;
+      ta.focus();
+      ta.select();
+      try { ta.setSelectionRange(0, ta.value.length); } catch (err) {}
+      var ok = false;
+      try { ok = document.execCommand('copy'); } catch (err) { ok = false; }
+      document.body.removeChild(ta);
+      if (prevFocus && typeof prevFocus.focus === 'function') {
+        try { prevFocus.focus({ preventScroll: true }); } catch (err) {}
+      }
+      return !!ok;
+    } catch (err) {
+      return false;
+    }
+  }
+
+  function handleCopy(btn) {
+    var block = btn.closest ? btn.closest('.code-block') : null;
+    var codeEl = block ? (block.querySelector('pre code') || block.querySelector('pre')) : null;
+    var text = codeEl ? codeEl.textContent : '';
+    if (!text) {
+      showCopyFeedback(btn, false);
+      return;
+    }
+    copyText(text).then(function (ok) {
+      showCopyFeedback(btn, !!ok);
+    }, function () {
+      showCopyFeedback(btn, false);
+    });
+  }
+
+  function showCopyFeedback(btn, ok) {
+    if (!btn.dataset.label) btn.dataset.label = (btn.textContent || '复制').trim();
+    if (btn._qdTimer) clearTimeout(btn._qdTimer);
+    btn.classList.remove('copied', 'failed');
+    btn.classList.add(ok ? 'copied' : 'failed');
+    btn.textContent = ok ? '已复制' : '复制失败';
+    btn._qdTimer = setTimeout(function () {
+      btn._qdTimer = 0;
+      btn.classList.remove('copied', 'failed');
+      btn.textContent = btn.dataset.label || '复制';
+    }, COPY_RESET_MS);
+  }
+
+  /* ============================================================
+   * 正文点击（复制按钮 / 页内锚点）
+   * ============================================================ */
+  function onContentClick(e) {
+    var target = e.target;
+    if (!target || !target.closest) return;
+    var btn = target.closest('.copy-btn');
+    if (btn) {
+      e.preventDefault();
+      e.stopPropagation();
+      handleCopy(btn);
+      return;
+    }
+    var link = target.closest('a[href]');
+    if (link) {
+      var href = link.getAttribute('href') || '';
+      if (href.length > 1 && href.charAt(0) === '#') {
+        var id = href.slice(1);
+        try { id = decodeURIComponent(id); } catch (err) {}
+        if (document.getElementById(id)) {
+          e.preventDefault();
+          scrollToHeading(id);
+        }
+      }
+    }
+  }
+
+  /* ============================================================
+   * 拖放打开 .md
+   * ============================================================ */
+  function dragHasFiles(e) {
+    var dt = e.dataTransfer;
+    if (!dt) return false;
+    var types = dt.types;
+    if (!types) return false;
+    for (var i = 0; i < types.length; i++) {
+      if (types[i] === 'Files') return true;
+    }
+    return false;
+  }
+
+  function readFileText(file) {
+    if (file && typeof file.text === 'function') return file.text();
+    return new Promise(function (resolve, reject) {
+      try {
+        var reader = new FileReader();
+        reader.onload = function () { resolve(String(reader.result || '')); };
+        reader.onerror = function () { reject(reader.error || new Error('read failed')); };
+        reader.readAsText(file, 'utf-8');
+      } catch (err) {
+        reject(err);
+      }
+    });
+  }
+
+  function onDrop(e) {
+    e.preventDefault();
+    state.dragDepth = 0;
+    document.body.classList.remove('drag-over');
+    if (!e.dataTransfer) return;
+    var files = e.dataTransfer.files;
+    if (!files || !files.length) return;
+    var file = files[0];
+    var name = file.name || '';
+    if (!TEXT_EXT_RE.test(name)) {
+      toast('仅支持 .md / .markdown / .txt 文件');
+      return;
+    }
+    if (file.size > MAX_DROP_BYTES) {
+      toast('文件太大（超过 32MB）');
+      return;
+    }
+    readFileText(file).then(function (text) {
+      var reqId = 'r-' + Date.now().toString(36) + '-' + (++state.reqSeq);
+      ipc({ type: 'render', reqId: reqId, text: text, baseDir: '', name: name });
+      ipc({ type: 'set-title', name: name });
+    }, function () {
+      toast('读取文件失败：' + name);
+    });
+  }
+
+  function toast(text, ms) {
+    var t = $('toast');
+    if (!t) return;
+    t.textContent = text;
+    t.classList.add('show');
+    if (state.toastTimer) clearTimeout(state.toastTimer);
+    state.toastTimer = setTimeout(function () {
+      state.toastTimer = 0;
+      t.classList.remove('show');
+    }, ms || 2000);
+  }
+
+  /* ============================================================
+   * 快捷键
+   * ============================================================ */
+  function reloadDoc() {
+    ipc({ type: 'reload' });
+  }
+
+  function onKeyDown(e) {
+    if (e.isComposing || e.defaultPrevented) return;
+    if (e.key === 'F5' && !e.ctrlKey && !e.metaKey && !e.altKey) {
+      e.preventDefault();
+      reloadDoc();
+      return;
+    }
+    if (e.altKey) return;
+    var mod = e.ctrlKey || e.metaKey;
+    if (!mod) return;
+
+    var key = e.key;
+    var code = e.code || '';
+    var lower = key.length === 1 ? key.toLowerCase() : key;
+
+    if (key === '=' || key === '+' || code === 'Equal' || code === 'NumpadAdd') {
+      e.preventDefault();
+      applyFont(state.fontSize + 1, true);
+      return;
+    }
+    if (key === '-' || key === '_' || code === 'Minus' || code === 'NumpadSubtract') {
+      e.preventDefault();
+      applyFont(state.fontSize - 1, true);
+      return;
+    }
+    if (key === '0' || code === 'Digit0' || code === 'Numpad0') {
+      e.preventDefault();
+      applyFont(FONT_DEFAULT, true);
+      return;
+    }
+    if (lower === 'o') {
+      e.preventDefault();
+      ipc({ type: 'open' });
+      return;
+    }
+    if (lower === 'r') {
+      e.preventDefault();
+      reloadDoc();
+      return;
+    }
+    if (lower === 'b') {
+      e.preventDefault();
+      toggleOutline();
+      return;
+    }
+  }
+
+  /* ============================================================
+   * 事件绑定
+   * ============================================================ */
+  function bindEvents() {
+    var on = function (id, evt, fn, opts) {
+      var node = $(id);
+      if (node) node.addEventListener(evt, fn, opts);
+    };
+
+    on('btn-collapse', 'click', function () { setOutlineCollapsed(true, true); });
+    on('btn-expand', 'click', function () { setOutlineCollapsed(false, true); });
+    on('btn-open', 'click', function () { ipc({ type: 'open' }); });
+    on('welcome-open', 'click', function () { ipc({ type: 'open' }); });
+    on('btn-reload', 'click', function () { reloadDoc(); });
+    on('btn-theme', 'click', function () { cycleTheme(); });
+    on('btn-font-dec', 'click', function () { applyFont(state.fontSize - 1, true); });
+    on('btn-font-inc', 'click', function () { applyFont(state.fontSize + 1, true); });
+    on('to-top', 'click', function () {
+      state.spyLockUntil = 0;
+      animateScrollTo(0, REDUCE_MOTION ? 0 : 380, function () { scheduleScrollUI(); });
+    });
+
+    var outlineScroller = $('outline-scroll');
+    if (outlineScroller) {
+      outlineScroller.addEventListener('click', function (e) {
+        var target = e.target;
+        if (!target || !target.closest) return;
+        var a = target.closest('.outline-item');
+        if (!a) return;
+        e.preventDefault();
+        scrollToHeading(a.dataset.id);
+      });
+    }
+
+    var content = $('content');
+    if (content) content.addEventListener('click', onContentClick);
+
+    window.addEventListener('scroll', scheduleScrollUI, { passive: true });
+    window.addEventListener('resize', scheduleScrollUI, { passive: true });
+    window.addEventListener('load', scheduleScrollUI);
+    window.addEventListener('wheel', function () { state.spyLockUntil = 0; stopScrollAnim(); }, { passive: true });
+    window.addEventListener('touchstart', function () { state.spyLockUntil = 0; }, { passive: true });
+    window.addEventListener('keydown', onKeyDown);
+
+    // 拖放
+    window.addEventListener('dragenter', function (e) {
+      if (!dragHasFiles(e)) return;
+      e.preventDefault();
+      state.dragDepth++;
+      document.body.classList.add('drag-over');
+    });
+    window.addEventListener('dragover', function (e) {
+      e.preventDefault();
+      if (e.dataTransfer) {
+        try { e.dataTransfer.dropEffect = 'copy'; } catch (err) {}
+      }
+      if (dragHasFiles(e)) document.body.classList.add('drag-over');
+    });
+    window.addEventListener('dragleave', function (e) {
+      if (!dragHasFiles(e)) return;
+      state.dragDepth = Math.max(0, state.dragDepth - 1);
+      if (state.dragDepth === 0) document.body.classList.remove('drag-over');
+    });
+    window.addEventListener('drop', onDrop);
+
+    if (darkMq) {
+      var onScheme = function () {
+        if (state.theme === 'auto') applyTheme('auto', false);
+      };
+      if (typeof darkMq.addEventListener === 'function') darkMq.addEventListener('change', onScheme);
+      else if (typeof darkMq.addListener === 'function') darkMq.addListener(onScheme);
+    }
+  }
+
+  /* ============================================================
+   * 启动
+   * ============================================================ */
+  function boot() {
+    var savedTheme = 'light';
+    var savedFont = FONT_DEFAULT;
+    var savedOutline = 'open';
+    try {
+      savedTheme = localStorage.getItem(STORE_THEME) || 'light';
+      var f = parseInt(localStorage.getItem(STORE_FONT) || '', 10);
+      if (isFinite(f)) savedFont = f;
+      savedOutline = localStorage.getItem(STORE_OUTLINE) || 'open';
+    } catch (err) {}
+
+    bindEvents();
+    applyTheme(savedTheme, false);
+    applyFont(savedFont, false);
+    setOutlineCollapsed(savedOutline === 'collapsed', false);
+
+    // 接管 Rust 回调并消费排队中的早期消息
+    window.__qingduHandle = function (msg) {
+      try {
+        var p = handleMessage(msg);
+        if (p && typeof p.catch === 'function') {
+          p.catch(function (err) { warn('[qingdu] message error', err); });
+        }
+      } catch (err) {
+        warn('[qingdu] message error', err);
+      }
+    };
+    if (typeof window.__qingduDrain === 'function') {
+      var early = window.__qingduDrain() || [];
+      for (var i = 0; i < early.length; i++) window.__qingduHandle(early[i]);
+    }
+
+    // 告诉 Rust 页面已就绪：若有当前文档会回推 {type:"current"}
+    ipc({ type: 'ready' });
+
+    // 若片刻后仍无文档，说明处于欢迎页：撤掉 booting 遮罩
+    setTimeout(function () {
+      if (!state.doc) document.body.classList.remove('booting');
+    }, 320);
+
+    scheduleScrollUI();
+  }
+
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', boot);
+  } else {
+    boot();
+  }
+})();

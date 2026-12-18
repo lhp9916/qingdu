@@ -1,0 +1,9 @@
+/target/
+/target-alt/
+dist/
+tests/.tmp/
+__pycache__/
+*.pyc
+*.pdb
+*.WebView2/
+*.log

@@ -1,0 +1,131 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="light">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>清读</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='15' fill='%232f6fe4'/%3E%3Cpath d='M32 22.5c-4-2.9-9-4-15-4v25.5c6 0 11 1.1 15 4 4-2.9 9-4 15-4V18.5c-6 0-11 1.1-15 4z' fill='%23fff'/%3E%3Cpath d='M32 22.5V48' stroke='%232f6fe4' stroke-width='2.2' stroke-linecap='round'/%3E%3C/svg%3E">
+<link rel="stylesheet" href="/assets/app.css">
+<style id="syntax-css"></style>
+<script>
+(function () {
+  // 首帧前恢复主题与字号，避免闪烁
+  try {
+    var t = localStorage.getItem('qingdu.theme') || 'light';
+    if (t !== 'light' && t !== 'dark' && t !== 'auto') t = 'light';
+    var dark = window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches;
+    var eff = t === 'auto' ? (dark ? 'dark' : 'light') : t;
+    document.documentElement.setAttribute('data-theme', eff);
+    document.documentElement.style.colorScheme = eff;
+    var f = parseInt(localStorage.getItem('qingdu.fontSize') || '', 10);
+    if (f >= 12 && f <= 26) document.documentElement.style.setProperty('--reading-size', f + 'px');
+  } catch (e) {}
+  // Rust 端通过 window.__qingdu(msg) 回调；app.js 尚未就绪时先排队
+  var queue = [];
+  window.__qingdu = function (msg) {
+    if (typeof window.__qingduHandle === 'function') {
+      try { window.__qingduHandle(msg); } catch (e) { if (window.console) console.error(e); }
+    } else {
+      queue.push(msg);
+    }
+  };
+  window.__qingduDrain = function () { return queue.splice(0, queue.length); };
+})();
+</script>
+</head>
+<body class="booting">
+
+<div id="progress" class="progress" aria-hidden="true"></div>
+
+<aside id="outline" class="outline" aria-label="文档大纲">
+  <div class="outline-head">
+    <span class="outline-title">大纲</span>
+    <button id="btn-collapse" class="icon-btn" type="button" title="收起大纲 (Ctrl+B)" aria-label="收起大纲">
+      <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M11 17l-5-5 5-5"/><path d="M18 17l-5-5 5-5"/></svg>
+    </button>
+  </div>
+  <nav id="outline-scroll" class="outline-scroll" aria-label="目录">
+    <div id="outline-list" class="outline-list"></div>
+    <div id="outline-empty" class="outline-empty" hidden>暂无标题</div>
+  </nav>
+  <div class="outline-foot">
+    <span><kbd>Ctrl</kbd> <kbd>B</kbd> 收起大纲</span>
+  </div>
+</aside>
+
+<button id="btn-expand" class="expand-btn" type="button" title="展开大纲 (Ctrl+B)" aria-label="展开大纲">
+  <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 6h16M4 12h16M4 18h10"/></svg>
+  <span>大纲</span>
+</button>
+
+<div id="toolbar" class="toolbar" role="toolbar" aria-label="阅读工具栏">
+  <button id="btn-open" class="tb-btn" type="button" title="打开文档 (Ctrl+O)" aria-label="打开文档">
+    <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>
+    <span>打开</span>
+  </button>
+  <button id="btn-reload" class="tb-btn" type="button" title="重新加载 (Ctrl+R)" aria-label="重新加载">
+    <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><path d="M21 3v6h-6"/></svg>
+  </button>
+  <span class="tb-sep" aria-hidden="true"></span>
+  <button id="btn-theme" class="tb-btn" type="button" title="切换主题：浅色 / 深色 / 自动" aria-label="切换主题">
+    <span id="theme-icon" class="tb-icon" aria-hidden="true"></span>
+    <span id="theme-label">浅色</span>
+  </button>
+  <button id="btn-font-dec" class="tb-btn tb-font" type="button" title="减小字号 (Ctrl+-)" aria-label="减小字号">A−</button>
+  <button id="btn-font-inc" class="tb-btn tb-font" type="button" title="增大字号 (Ctrl+=)" aria-label="增大字号">A+</button>
+</div>
+
+<div id="page" class="page">
+
+  <section id="welcome" class="welcome" aria-label="欢迎">
+    <div class="welcome-glow" aria-hidden="true"></div>
+    <div class="welcome-inner">
+      <div class="welcome-logo" aria-hidden="true">
+        <svg viewBox="0 0 64 64" fill="none"><defs><linearGradient id="qd-logo-g" x1="0" y1="0" x2="64" y2="64" gradientUnits="userSpaceOnUse"><stop stop-color="#4f9cf9"/><stop offset="1" stop-color="#2f6fe4"/></linearGradient></defs><rect x="2" y="2" width="60" height="60" rx="16" fill="url(#qd-logo-g)"/><path d="M32 22.5c-4-2.9-9-4-15-4v25.5c6 0 11 1.1 15 4 4-2.9 9-4 15-4V18.5c-6 0-11 1.1-15 4z" fill="#fff" opacity=".97"/><path d="M32 22.5V48" stroke="#2f6fe4" stroke-width="2.2" stroke-linecap="round"/><path d="M20.5 24.5c2.6.2 5 .8 7 1.9M20.5 30c2.6.2 5 .8 7 1.9M43.5 24.5c-2.6.2-5 .8-7 1.9M43.5 30c-2.6.2-5 .8-7 1.9" stroke="#2f6fe4" stroke-width="1.8" stroke-linecap="round" opacity=".55"/></svg>
+      </div>
+      <h1 class="welcome-title">清读</h1>
+      <p class="welcome-sub">QINGDU · 本地 MARKDOWN 阅读器</p>
+      <p class="welcome-tagline">轻量、安静、专注。左侧大纲随滚动高亮，Typora 级排版，毫秒级打开你的本地文档。</p>
+      <div class="welcome-actions">
+        <button id="welcome-open" class="btn-primary" type="button">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>
+          <span>打开 Markdown 文件</span>
+        </button>
+      </div>
+      <p class="welcome-drop">也可以把 <code>.md</code> 文件直接拖进窗口</p>
+      <div class="shortcut-grid" aria-label="快捷键提示">
+        <div class="shortcut"><kbd>Ctrl</kbd><kbd>O</kbd><span>打开文档</span></div>
+        <div class="shortcut"><kbd>Ctrl</kbd><kbd>B</kbd><span>折叠 / 展开大纲</span></div>
+        <div class="shortcut"><kbd>Ctrl</kbd><kbd>=</kbd><span>放大字号</span></div>
+        <div class="shortcut"><kbd>Ctrl</kbd><kbd>−</kbd><span>缩小字号</span></div>
+        <div class="shortcut"><kbd>Ctrl</kbd><kbd>0</kbd><span>恢复默认字号</span></div>
+        <div class="shortcut"><kbd>Ctrl</kbd><kbd>R</kbd><span>重新加载文档</span></div>
+      </div>
+    </div>
+  </section>
+
+  <article id="article" class="article" aria-label="文档内容">
+    <div id="content" class="content"></div>
+    <footer id="doc-footer" class="doc-footer" hidden></footer>
+  </article>
+
+</div>
+
+<button id="to-top" class="to-top" type="button" title="返回顶部" aria-label="返回顶部">
+  <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 19V5"/><path d="M5 12l7-7 7 7"/></svg>
+</button>
+
+<div id="drop-overlay" class="drop-overlay" aria-hidden="true">
+  <div class="drop-card">
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 16V4"/><path d="M7 9l5-5 5 5"/><path d="M4 16v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2"/></svg>
+    <div class="drop-title">松开以打开文档</div>
+    <div class="drop-sub">支持 .md / .markdown / .txt</div>
+  </div>
+</div>
+
+<div id="toast" class="toast" role="status" aria-live="polite"></div>
+
+<script src="/assets/app.js"></script>
+</body>
+</html>
