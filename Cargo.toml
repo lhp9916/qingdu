@@ -1,6 +1,6 @@
 [package]
 name = "qingdu"
-version = "0.1.1"
+version = "0.1.2"
 edition = "2021"
 description = "清读 QingDu — 轻量本地 Markdown 阅读器"
 publish = false

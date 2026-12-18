@@ -288,7 +288,7 @@ body:not(.has-doc) .outline { display: none; }
   display: none;
   align-items: center;
   gap: 6px;
-  height: 30px;
+  height: 32px;
   padding: 0 13px 0 9px;
   border-radius: 999px;
   border: 1px solid var(--border-soft);
@@ -316,16 +316,16 @@ body.has-doc.outline-collapsed .expand-btn { display: inline-flex; }
   gap: 2px;
   padding: 4px;
   border-radius: 999px;
+  /* 实色底，不做毛玻璃：滚动时不再把下方文字糊掉 */
   background: var(--bg);
-  background: color-mix(in srgb, var(--bg) 80%, transparent);
-  -webkit-backdrop-filter: blur(10px) saturate(1.2);
-  backdrop-filter: blur(10px) saturate(1.2);
-  border: 1px solid var(--border-soft);
+  border: 1px solid var(--border);
   box-shadow: var(--shadow-sm);
-  opacity: 0.74;
-  transition: opacity 0.18s ease, background-color 0.2s ease, border-color 0.2s ease;
+  opacity: 0.92;
+  transition: opacity 0.18s ease, transform 0.22s ease, background-color 0.2s ease, border-color 0.2s ease;
 }
 .toolbar:hover, .toolbar:focus-within { opacity: 1; }
+/* 向下滚动时收起，向上滚 / 鼠标靠近顶部 / 键盘聚焦时再出现 */
+body.toolbar-hidden .toolbar { transform: translateY(-140%); opacity: 0; pointer-events: none; }
 
 .tb-btn {
   display: inline-flex;
@@ -336,7 +336,7 @@ body.has-doc.outline-collapsed .expand-btn { display: inline-flex; }
   border: 1px solid transparent;
   border-radius: 999px;
   background: transparent;
-  color: var(--fg-muted);
+  color: var(--fg-soft);
   font-size: 12.5px;
   font-weight: 500;
   line-height: 1;
@@ -352,7 +352,7 @@ body.has-doc.outline-collapsed .expand-btn { display: inline-flex; }
 .tb-icon svg { display: block; }
 .tb-font { font-size: 13px; padding: 0 8px; letter-spacing: -0.02em; }
 .tb-sep { width: 1px; height: 16px; background: var(--border-soft); margin: 0 2px; flex: none; }
-body:not(.has-doc) #btn-reload, body:not(.has-doc) .tb-sep { display: none; }
+body:not(.has-doc) #btn-reload, body:not(.has-doc) .tb-sep, body:not(.has-doc) #btn-open { display: none; }
 
 /* ---------- 页面骨架 ---------- */
 .page {
@@ -571,26 +571,27 @@ button:focus-visible, a:focus-visible {
 .content li::marker { color: var(--fg-faint); }
 .content li.task-item { list-style: none; }
 .content li.task-item input[type="checkbox"] {
-  width: 1em;
-  height: 1em;
+  width: 0.95em;
+  height: 0.95em;
   margin: 0 0.5em 0 0;
   vertical-align: -0.1em;
+  transform: translateY(1px);
   accent-color: var(--accent);
 }
 
 /* 引用 */
 .content blockquote {
   margin: 1.25em 0;
-  padding: 0.62em 1.15em;
+  padding: 0.68em 1.1em;
   border-left: 4px solid var(--accent);
   background: var(--quote-bg);
   color: var(--quote-fg);
-  border-radius: 4px var(--radius-lg) var(--radius-lg) 4px;
+  border-radius: 8px;
 }
 .content blockquote > :first-child { margin-top: 0; }
 .content blockquote > :last-child { margin-bottom: 0; }
 .content blockquote p { margin: 0.45em 0; }
-.content blockquote blockquote { margin: 0.7em 0; padding-left: 0.95em; background: transparent; border-left: 3px solid var(--border); border-radius: 0 8px 8px 0; color: var(--fg-muted); }
+.content blockquote blockquote { margin: 0.7em 0; padding-left: 0.9em; background: transparent; border-left: 2px solid var(--border); border-radius: 0 6px 6px 0; color: var(--fg-soft); font-size: 0.95em; }
 
 /* 行内代码（不含代码块） */
 .content :not(pre) > code {
@@ -631,20 +632,32 @@ button:focus-visible, a:focus-visible {
   user-select: none;
 }
 .content .code-lang {
-  letter-spacing: 0.06em;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+.content .code-lang::before {
+  content: "";
+  flex: none;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--accent);
+  opacity: 0.7;
 }
 .content .copy-btn {
   appearance: none;
   -webkit-appearance: none;
   flex: none;
+  min-height: 24px;
   padding: 2px 10px;
-  border: 1px solid transparent;
+  border: 1px solid var(--border);
   border-radius: 6px;
-  background: transparent;
-  color: var(--fg-muted);
+  background: var(--bg);
+  color: var(--fg-soft);
   font-family: var(--font-sans);
   font-size: 12px;
   line-height: 1.4;
@@ -652,10 +665,10 @@ button:focus-visible, a:focus-visible {
   user-select: none;
   transition: background-color 0.15s ease, color 0.15s ease, border-color 0.15s ease;
 }
-.content .copy-btn:hover { background: var(--accent-soft); color: var(--accent); border-color: var(--border-soft); }
+.content .copy-btn:hover { background: var(--accent-soft); color: var(--accent); border-color: var(--accent); }
 .content .copy-btn:active { transform: translateY(0.5px); }
-.content .copy-btn.copied { color: var(--ok); font-weight: 600; }
-.content .copy-btn.failed { color: var(--err); }
+.content .copy-btn.copied { color: var(--ok); border-color: var(--ok); font-weight: 600; }
+.content .copy-btn.failed { color: var(--err); border-color: var(--err); }
 
 .content .code-block pre {
   margin: 0;
@@ -708,6 +721,7 @@ button:focus-visible, a:focus-visible {
   color: var(--fg);
   white-space: nowrap;
 }
+.content th code, .content td code { padding: 0.08em 0.32em; font-size: 0.86em; }
 .content th, .content td {
   padding: 9px 14px;
   border-bottom: 1px solid var(--border-soft);
@@ -726,6 +740,8 @@ button:focus-visible, a:focus-visible {
   background: var(--border-soft);
   border-radius: 2px;
 }
+/* 紧跟 h2 的水平线：h2 自带底线，收紧间距免得像排版重复 */
+.content h2 + hr { margin-top: 0.3em; }
 
 /* 图片 */
 .content img {
@@ -758,14 +774,22 @@ button:focus-visible, a:focus-visible {
 }
 .content .footnote-definition-label {
   flex: none;
+  min-width: 1.25em;
   font-weight: 600;
   color: var(--accent);
 }
+/* 脚注区与正文之间的分隔线 + 留白（PRD AC-R16） */
+.content p + .footnote-definition {
+  margin-top: 1.8em;
+  padding-top: 1.1em;
+  border-top: 1px solid var(--border-soft);
+}
+.content .footnote-definition { margin: 0.55em 0; }
 .content .footnote-definition p { margin: 0; display: inline; }
 .content sup.footnote-reference { font-size: 0.75em; line-height: 0; }
 .content sup.footnote-reference a { border: none; padding: 0 0.1em; }
-.content .footnote-backref { margin-left: 0.45em; border: none; color: var(--accent); font-size: 0.95em; text-decoration: none; }
-.content .footnote-backref:hover { text-decoration: underline; }
+.content .footnote-backref { margin-left: 0.45em; border: none; color: var(--fg-faint); font-size: 0.85em; text-decoration: none; }
+.content .footnote-backref:hover { color: var(--accent); text-decoration: underline; }
 
 /* 其他 */
 .content kbd { font-size: 0.8em; padding: 0.1em 0.42em; }
@@ -823,8 +847,8 @@ button:focus-visible, a:focus-visible {
 /* ---------- 返回顶部 ---------- */
 .to-top {
   position: fixed;
-  right: 24px;
-  bottom: 26px;
+  right: 22px;
+  bottom: 22px;
   z-index: 55;
   width: 42px;
   height: 42px;

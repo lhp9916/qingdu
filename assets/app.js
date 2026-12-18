@@ -448,6 +448,32 @@
     });
   }
 
+  var lastScrollY = 0;
+
+  // 向下滚动时收起右上工具栏（避免它浮在正文列上方挡住文字），
+  // 向上滚动、回到顶部、鼠标靠近顶部或键盘聚焦时重新出现。
+  function updateToolbar(y, hasDoc) {
+    var body = document.body;
+    if (!hasDoc) {
+      body.classList.remove('toolbar-hidden');
+      lastScrollY = y;
+      return;
+    }
+    var hidden = body.classList.contains('toolbar-hidden');
+    if (y <= 80) hidden = false;
+    else if (y > lastScrollY + 6) hidden = true;
+    else if (y < lastScrollY - 6) hidden = false;
+    body.classList.toggle('toolbar-hidden', hidden);
+    lastScrollY = y;
+  }
+
+  function revealToolbar() {
+    if (document.body.classList.contains('toolbar-hidden')) {
+      document.body.classList.remove('toolbar-hidden');
+      lastScrollY = window.scrollY || document.documentElement.scrollTop || 0;
+    }
+  }
+
   function updateScrollUI() {
     var docEl = document.documentElement;
     var hasDoc = document.body.classList.contains('has-doc');
@@ -461,6 +487,7 @@
     var toTop = $('to-top');
     if (toTop) toTop.classList.toggle('show', hasDoc && y > 400);
 
+    updateToolbar(y, hasDoc);
     if (hasDoc) updateSpy();
   }
 
@@ -802,6 +829,9 @@
     window.addEventListener('resize', scheduleScrollUI, { passive: true });
     window.addEventListener('load', scheduleScrollUI);
     window.addEventListener('wheel', function () { state.spyLockUntil = 0; stopScrollAnim(); }, { passive: true });
+    window.addEventListener('mousemove', function (e) { if (e.clientY < 84) revealToolbar(); }, { passive: true });
+    var toolbarEl = document.querySelector('.toolbar');
+    if (toolbarEl) toolbarEl.addEventListener('focusin', revealToolbar);
     window.addEventListener('touchstart', function () { state.spyLockUntil = 0; }, { passive: true });
     window.addEventListener('keydown', onKeyDown);
 
