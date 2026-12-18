@@ -42,8 +42,12 @@ jobs:
       - name: Smoke test (bench demo)
         shell: pwsh
         run: |
-          .\target\release\qingdu.exe --bench samples\demo.md
-          if ($LASTEXITCODE -ne 0) { exit 1 }
+          # 带窗口子系统的 exe 在 pwsh 里 \`&\` 不会等待，用 Start-Process -Wait 取退出码并收集 stdout
+          $p = Start-Process -FilePath .\target\release\qingdu.exe -ArgumentList '--bench','samples\demo.md' -Wait -PassThru -NoNewWindow -RedirectStandardOutput bench.json
+          if ($p.ExitCode -ne 0) { Write-Error "bench exited $($p.ExitCode)"; exit 1 }
+          $j = Get-Content bench.json -Raw | ConvertFrom-Json
+          Write-Host "bench: ms=$($j.ms) outline=$($j.outline) bytes=$($j.bytes)"
+          if ($j.outline -ne 25 -or $j.ms -ge 100) { Write-Error "unexpected bench result"; exit 1 }
 
       - name: Determine version
         id: ver
