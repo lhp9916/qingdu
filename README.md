@@ -6,7 +6,8 @@
 
 - 左侧大纲：随滚动高亮当前章节，点击平滑定位，`Ctrl+B` 折叠
 - Typora 级排版：16px 基准、1.75 行高、浅色 / 深色 / 自动三主题
-- 代码高亮（syntect，深浅双配色，对比度有保障）+ 一键复制
+- 代码高亮：自带 QingDu Light / Dark 两套配色（JSON 键/字符串/数字/字面量分色，token 对比度全部 ≥4.5:1）+ 一键复制
+- 50+ 语言：Rust、JavaScript / TypeScript / TSX / JSX、Python、Go、Java、C / C++ / C#、Ruby、PHP、Lua、Swift、Dart、Bash、JSON、TOML、YAML、Dockerfile、INI、SQL、HTML / CSS / XML、Markdown、Diff 等
 - GFM：表格、任务列表、脚注（带回链）、删除线、相对路径图片
 - 文件被外部保存时自动刷新并保持滚动位置；0 字节/未变化不闪屏
 - 快捷键：`Ctrl+O` 打开，`Ctrl+R` 重载，`Ctrl+B` 折叠大纲，`Ctrl+=` / `Ctrl+-` / `Ctrl+0` 调字号

@@ -49,12 +49,36 @@ pub static HL_NANOS: AtomicU64 = AtomicU64::new(0);
 pub static HL_BLOCKS: AtomicU64 = AtomicU64::new(0);
 pub static HL_CHARS: AtomicU64 = AtomicU64::new(0);
 
+/// Base syntect set + bundled extras, built by build.rs into `syntaxes.dump`.
+const SYNTAX_DUMP: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/syntaxes.dump"));
+
 pub fn syntax_set() -> &'static SyntaxSet {
-    SYNTAX_SET.get_or_init(SyntaxSet::load_defaults_newlines)
+    SYNTAX_SET.get_or_init(|| syntect::dumps::from_binary::<SyntaxSet>(SYNTAX_DUMP))
 }
 
+/// Our own light/dark themes (QingDu Light / QingDu Dark) replace syntect's
+/// washed-out stock palettes.
+const THEME_LIGHT_SRC: &str = include_str!("../assets/themes/qingdu-light.tmTheme");
+const THEME_DARK_SRC: &str = include_str!("../assets/themes/qingdu-dark.tmTheme");
+
 pub fn theme_set() -> &'static ThemeSet {
-    THEME_SET.get_or_init(ThemeSet::load_defaults)
+    THEME_SET.get_or_init(|| {
+        let mut set = ThemeSet::new();
+        for (name, src) in [("QingDu Light", THEME_LIGHT_SRC), ("QingDu Dark", THEME_DARK_SRC)] {
+            let mut cursor = std::io::Cursor::new(src.as_bytes());
+            match ThemeSet::load_from_reader(&mut cursor) {
+                Ok(t) => {
+                    set.themes.insert(name.to_string(), t);
+                }
+                Err(e) => eprintln!("qingdu: failed to load theme {name}: {e}"),
+            }
+        }
+        if set.themes.is_empty() {
+            ThemeSet::load_defaults()
+        } else {
+            set
+        }
+    })
 }
 
 /// Common fence languages whose regex tables are compiled ahead of time.
@@ -207,7 +231,7 @@ pub fn syntax_css(mode: &str) -> &'static str {
     let cell = if dark { &CSS_DARK } else { &CSS_LIGHT };
     cell.get_or_init(|| {
         let ts = theme_set();
-        let name = if dark { "base16-ocean.dark" } else { "InspiredGitHub" };
+        let name = if dark { "QingDu Dark" } else { "QingDu Light" };
         let theme = ts.themes.get(name).or_else(|| ts.themes.values().next());
         let raw = match theme {
             Some(t) => css_for_theme_with_class_style(t, ClassStyle::Spaced).unwrap_or_default(),
@@ -446,13 +470,32 @@ fn is_plain_token(token: &str) -> bool {
     token.is_empty() || matches!(token, "text" | "txt" | "plain" | "plaintext" | "none")
 }
 
+/// Fence info tokens that differ from the syntax extension/name.
+fn alias_token(token: &str) -> &str {
+    match token {
+        "typescript" | "mts" | "cts" => "ts",
+        "tsx" | "typescriptreact" => "tsx",
+        "jsx" => "tsx",
+        "csharp" | "c#" | "dotnet" => "cs",
+        "docker" | "containerfile" => "dockerfile",
+        "ps1" | "pwsh" | "ps" => "powershell",
+        "yml" => "yaml",
+        "golang" => "go",
+        "objc" | "objective-c" => "m",
+        "c++" => "cpp",
+        other => other,
+    }
+}
+
 fn highlight_code(code: &str, token: &str, ss: &SyntaxSet) -> String {
     if is_plain_token(token) {
         return escaped(code);
     }
+    let token = alias_token(token);
     let syntax = match ss
         .find_syntax_by_token(token)
         .or_else(|| ss.find_syntax_by_extension(token))
+        .or_else(|| ss.find_syntax_by_name(token))
     {
         Some(s) => s,
         None => return escaped(code),

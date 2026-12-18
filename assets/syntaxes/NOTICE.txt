@@ -1,0 +1,9 @@
+Third-party syntax definitions bundled into qingdu.exe's syntax set:
+
+- TypeScript.sublime-syntax, TSX.sublime-syntax (TypeScriptReact),
+  INI.sublime-syntax, Swift.sublime-syntax, Dart.sublime-syntax
+  — from https://github.com/sharkdp/bat (MIT / Apache-2.0)
+- TOML.sublime-syntax — from https://github.com/sublimehq/Packages
+- Dockerfile.sublime-syntax — written for QingDu (minimal)
+
+The base syntax set comes from syntect's default syntaxes.
