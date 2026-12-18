@@ -74,7 +74,7 @@ use serde_json::{json, Value};
 use tao::dpi::LogicalSize;
 use tao::event::{Event, WindowEvent};
 use tao::event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy};
-use tao::window::{Window, WindowBuilder};
+use tao::window::{Icon, Window, WindowBuilder};
 use wry::{WebView, WebViewBuilder};
 
 const APP_TITLE: &str = "清读";
@@ -131,8 +131,12 @@ fn main() {
     let event_loop = EventLoopBuilder::<UserEvent>::with_user_event().build();
     let proxy = event_loop.create_proxy();
 
+    // Runtime window icon (title bar + taskbar button). The same artwork is also
+    // embedded as an exe resource by build.rs for Explorer / shortcuts.
+    let window_icon = Icon::from_rgba(include_bytes!("../assets/icon-64.rgba").to_vec(), 64, 64).ok();
     let window = match WindowBuilder::new()
         .with_title(APP_TITLE)
+        .with_window_icon(window_icon)
         .with_inner_size(LogicalSize::new(WINDOW_W, WINDOW_H))
         .with_min_inner_size(LogicalSize::new(MIN_W, MIN_H))
         .build(&event_loop)
@@ -143,6 +147,15 @@ fn main() {
             std::process::exit(1);
         }
     };
+
+    // tao's `with_window_icon` only sets the small (title bar) icon; the taskbar /
+    // Alt+Tab icon is the "big" one and needs a separate call.
+    #[cfg(windows)]
+    {
+        use tao::platform::windows::WindowExtWindows;
+        let big_icon = Icon::from_rgba(include_bytes!("../assets/icon-64.rgba").to_vec(), 64, 64).ok();
+        window.set_taskbar_icon(big_icon);
+    }
 
     let state: Arc<Mutex<AppState>> = Arc::new(Mutex::new(AppState::new()));
 

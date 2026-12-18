@@ -1,6 +1,6 @@
 ; 清读 QingDu — Inno Setup 安装脚本
 #ifndef MyAppVersion
-  #define MyAppVersion "0.1.0"
+  #define MyAppVersion "0.1.1"
 #endif
 #define MyAppName "清读 QingDu"
 #define MyAppPublisher "QingDu"
@@ -27,6 +27,7 @@ SolidCompression=yes
 WizardStyle=modern
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
+SetupIconFile=..\assets\qingdu.ico
 UninstallDisplayIcon={app}\{#MyAppExeName}
 SetupLogging=yes
 

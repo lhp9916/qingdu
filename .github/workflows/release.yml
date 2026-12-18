@@ -29,6 +29,9 @@ jobs:
         with:
           workspaces: ". -> target"
 
+      - name: MSVC dev environment (rc.exe for the icon resource)
+        uses: ilammy/msvc-dev-cmd@v1
+
       - name: Build release
         run: cargo build --release --locked
 

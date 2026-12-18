@@ -1,3 +1,5 @@
+<img src="assets/icon.png" width="84" align="right" alt="清读 QingDu">
+
 # 清读 QingDu
 
 轻量、快速、安静的本地 Markdown 阅读器。Rust + tao/wry（WebView2），单 exe，无外部依赖。
