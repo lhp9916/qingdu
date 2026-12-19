@@ -81,3 +81,35 @@
 - 渲染 C-01…C-17：窗口 1180×780 与 `has-doc`；h1–h6 数量 1/9/12/1/1/1；id h-1…h-25 连续；大纲 25 条且 id/level 对应、纯文本；3 张表含 6 行×5 列宽表、对齐 left/center/right 齐全；任务列表 5 项全部 disabled、3 项 checked；7 个代码块均有 pre/复制按钮、483 个 token span；语言 rust/js/python/bash/json + 2 个降级 label；脚注 2 引用/2 定义/2 回链 `#fnref-size`、`#fnref-perf`；本地图 320px 正常、远程图标 `.img-broken` 且有 alt；hr=2、blockquote=4（嵌套 1）、del=2、kbd=2；无 `**`/围栏/`[^` 泄漏；外链与自动链接均在。
 - 版式 S-01…S-16：860px 居中、侧栏 264、缩进 14px 步进、16px/1.75/0.92em、字体栈含 Microsoft YaHei/Cascadia、标题字号与间距、h1/h2 下边线、两套主题对比度与 token、表格斑马纹与内边距、代码块圆角 10px 内边距 14/16、引用 4px 边框与嵌套区分、图片圆角 12px、行内代码样式。
 - 交互 O/T/F/P/K/R/E：scroll-spy 70/70、大纲点击 4 例、Ctrl+B 折叠/展开、主题三态循环+深色对比度、字号缩放与边界、进度条、返回顶部、复制与剪贴板比对、统计 400 字=1 分钟、自动刷新 288.6ms/touch/0 字节/恢复、JS 错误 0。
+
+
+---
+
+## 10. v0.1.4 内存问题复盘（2026-12-19）
+
+**现象**：v0.1.3 实测主进程常驻内存异常偏高（欢迎页 296MB / demo 296MB / big.md 416MB 工作集），远高于 Rust 原生程序应有的量级。
+
+**根因**：syntect 的 `default-fancy`（fancy-regex）后端。启动预热 40+ 种语言的语法时，每个正则都被编译成体积很大的回溯引擎对象；`qingdu --memprobe` 逐语言打点显示私有内存从 2.0MB 一路涨到 280.6MB（TypeScript +88MB、TSX +53MB、JS +18MB、Rust +14MB、C++ +16MB、Markdown +15MB、Python +11MB）。也就是说不是文档数据、不是 WebView2，而是高亮器的正则编译常驻内存。
+
+**修复**：
+1. syntect 后端从 `regex-fancy` 切到 `regex-onig`（Oniguruma C 库，经 cc 编译：本地 gnu 用 gcc、CI msvc 用 cl 均验证通过）；旧后端注释里“需要全局作用域锁、并行不缩放”的限制随之消失。
+2. `WARM_LANGS` 从 45 个精简为 14 个核心语言（rust / js / javascript / python / py / bash / sh / shell / zsh / json / html / css / ts / typescript），其余（TSX、C/C++、Java、Go、SQL、YAML、TOML、Markdown、Dockerfile、INI、PHP、Ruby、Swift、Dart…）首次用到时懒编译。
+3. `HL_BUDGET_MS` 40 → 32，给 1MB 文档留出更稳健的 100ms 余量。
+4. 新增隐藏诊断项 `qingdu --memprobe`（逐阶段/逐语言打印 WS 与 Private）。
+
+**复测数据（v0.1.4，exe 2,303,488 字节 / 2.20MB）**：
+
+| 指标 | v0.1.3 | v0.1.4 |
+|---|---|---|
+| 预热后进程内存 | WS 283.5MB / Priv 280.6MB | **WS 20.6MB / Priv 15.1MB** |
+| 主进程 · 欢迎页 | — | **WS 44.7MB / Priv 23.5MB** |
+| 主进程 · demo.md | WS 296.4MB / Priv 282.7MB | **WS 45.2MB / Priv 25.0MB** |
+| 主进程 · big.md | WS 415.6MB / Priv 404.3MB | **WS 54.1MB / Priv 33.5MB** |
+| demo.md 渲染 ms（5 次） | 7.9–10.5 | **3.2 / 2.8 / 3.1 / 2.9 / 2.7（中位 2.9，达 ≤5ms 目标）** |
+| big.md 渲染 ms（5 次） | 62.8–66.6 | **56.0 / 51.9 / 52.1 / 52.0 / 51.6（中位 52.0，<100 过，距 ≤50 目标差 2ms）** |
+| 回归 qa_live.py | 55/55 | **55/55** |
+| token 对比度 | 浅 4.92 / 深 4.80，100% ≥4.5 | 同左（未受后端切换影响） |
+
+**AC-P8 重新判定**：主进程工作集门槛 ≤50MB —— 欢迎页 44.7MB、demo.md 45.2MB **通过**；big.md 54.1MB 仍超出 4.1MB（目标 ≤30MB 未达）。WebView2 运行时子进程（6 个，Edge 内核固有）合计欢迎页 335.7MB / demo 369.5MB / big 514.1MB，整组 total 380.4 / 414.8 / 568.2MB，仍超“整组 ≤250MB”门槛——这部分取决于系统 WebView2 Runtime 版本，应用侧可调空间有限。big.md 因 32ms 高亮预算，每次高亮块数在 554–666 / 802 间浮动（设计内）。
+
+**结论行（v0.1.4）**：内存异常主因已定位并修复（主进程 −85%）；AC-P8 主进程项从 4 项全 FAIL 变为 demo 通过、big 仍超 4.1MB；其余回归项与 v0.1.3 持平。

@@ -10,6 +10,7 @@
 - 50+ 语言：Rust、JavaScript / TypeScript / TSX / JSX、Python、Go、Java、C / C++ / C#、Ruby、PHP、Lua、Swift、Dart、Bash、JSON、TOML、YAML、Dockerfile、INI、SQL、HTML / CSS / XML、Markdown、Diff 等
 - GFM：表格、任务列表、脚注（带回链）、删除线、相对路径图片
 - 文件被外部保存时自动刷新并保持滚动位置；0 字节/未变化不闪屏
+- 轻量：单 exe 约 2.2MB，主进程内存约 45–55MB（Oniguruma 高亮引擎 + 精简预热，1MB 文档渲染约 52ms）
 - 快捷键：`Ctrl+O` 打开，`Ctrl+R` 重载，`Ctrl+B` 折叠大纲，`Ctrl+=` / `Ctrl+-` / `Ctrl+0` 调字号
 
 ## 下载安装

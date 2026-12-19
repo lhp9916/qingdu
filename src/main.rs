@@ -125,6 +125,11 @@ fn main() {
         run_bench(args.get(1).map(|s| s.as_str()));
         return;
     }
+    // Hidden helper: `qingdu --memprobe` reports process memory after each startup stage.
+    if args.first().map(|a| a == "--memprobe").unwrap_or(false) {
+        run_memprobe();
+        return;
+    }
 
     render::warmup();
 
@@ -231,6 +236,61 @@ fn main() {
         }
     });
 }
+
+#[cfg(windows)]
+fn current_mem_mb() -> (f64, f64) {
+    #[repr(C)]
+    struct Pmc {
+        cb: u32,
+        page_faults: u32,
+        peak_ws: usize,
+        ws: usize,
+        quota_peak_paged: usize,
+        quota_paged: usize,
+        quota_peak_nonpaged: usize,
+        quota_nonpaged: usize,
+        pagefile: usize,
+        peak_pagefile: usize,
+        private: usize,
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetCurrentProcess() -> isize;
+        fn K32GetProcessMemoryInfo(h: isize, pmc: *mut Pmc, cb: u32) -> i32;
+    }
+    let mut pmc = Pmc { cb: std::mem::size_of::<Pmc>() as u32, page_faults: 0, peak_ws: 0, ws: 0, quota_peak_paged: 0, quota_paged: 0, quota_peak_nonpaged: 0, quota_nonpaged: 0, pagefile: 0, peak_pagefile: 0, private: 0 };
+    unsafe {
+        if K32GetProcessMemoryInfo(GetCurrentProcess(), &mut pmc, pmc.cb) != 0 {
+            return (pmc.ws as f64 / 1048576.0, pmc.private as f64 / 1048576.0);
+        }
+    }
+    (0.0, 0.0)
+}
+
+#[cfg(not(windows))]
+fn current_mem_mb() -> (f64, f64) { (0.0, 0.0) }
+
+#[cfg(windows)]
+fn run_memprobe() {
+    let show = |label: &str| {
+        let (ws, private) = current_mem_mb();
+        println!("{label:28} WS={ws:7.1}MB  Private={private:7.1}MB");
+    };
+    show("after main() start");
+    {
+        let ss = render::syntax_set();
+        show("after SyntaxSet load");
+        let _ = ss.syntaxes().len();
+        let _ = render::syntax_css("light");
+        let _ = render::syntax_css("dark");
+        show("after syntax css x2");
+    }
+    render::warmup_traced(&show);
+    show("after warmup (full)");
+}
+
+#[cfg(not(windows))]
+fn run_memprobe() {}
 
 fn run_bench(file: Option<&str>) {
     let Some(file) = file else {

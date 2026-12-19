@@ -83,35 +83,53 @@ pub fn theme_set() -> &'static ThemeSet {
 
 /// Common fence languages whose regex tables are compiled ahead of time.
 const WARM_LANGS: &[&str] = &[
-    "rust", "js", "javascript", "jsx", "ts", "typescript", "tsx", "python", "py", "bash", "sh",
-    "shell", "zsh", "json", "html", "xml", "css", "scss", "c", "cpp", "c++", "csharp", "java",
-    "go", "sql", "yaml", "yml", "toml", "markdown", "md", "diff", "dockerfile", "ini", "php",
-    "ruby", "swift", "kotlin", "lua", "text",
+    // Only the core languages are pre-compiled at startup (cheap with the
+    // Oniguruma backend). Everything else — TSX, C/C++, Java, Markdown, TOML,
+    // YAML, Dockerfile, ... — compiles lazily on first use, which keeps resident
+    // memory small while common docs still open instantly.
+    "rust", "js", "javascript", "python", "py", "bash", "sh", "shell", "zsh", "json", "html",
+    "css", "ts", "typescript",
 ];
 
-/// Warm up the (fairly expensive) syntax/theme tables and both CSS variants.
-/// With syntect's fancy-regex backend each syntax compiles its regex set on first
-/// use (~200ms for Rust alone), so pay that once at startup instead of on the
-/// first document render.
+/// Warm up the syntax/theme tables, both CSS variants and the core languages.
+/// Each syntax compiles its Oniguruma regex set on first use, so we pay the few
+/// milliseconds for common languages once at startup instead of on the first render.
 pub fn warmup() {
     let ss = syntax_set();
     let _ = syntax_css("light");
     let _ = syntax_css("dark");
     for lang in WARM_LANGS {
-        let syntax = ss
-            .find_syntax_by_token(lang)
-            .or_else(|| ss.find_syntax_by_extension(lang))
-            .unwrap_or_else(|| ss.find_syntax_plain_text());
-        let sample = WARM_SAMPLES
-            .iter()
-            .find(|(l, _)| l.eq_ignore_ascii_case(lang))
-            .map(|(_, s)| *s)
-            .unwrap_or(GENERIC_WARM_SAMPLE);
-        let mut gen = ClassedHTMLGenerator::new_with_class_style(syntax, ss, ClassStyle::Spaced);
-        for line in LinesWithEndings::from(sample) {
-            let _ = gen.parse_html_for_line_which_includes_newline(line);
-        }
-        let _ = gen.finalize();
+        warm_one(ss, lang);
+    }
+}
+
+fn warm_one(ss: &SyntaxSet, lang: &str) {
+    let syntax = ss
+        .find_syntax_by_token(lang)
+        .or_else(|| ss.find_syntax_by_extension(lang))
+        .unwrap_or_else(|| ss.find_syntax_plain_text());
+    let sample = WARM_SAMPLES
+        .iter()
+        .find(|(l, _)| l.eq_ignore_ascii_case(lang))
+        .map(|(_, s)| *s)
+        .unwrap_or(GENERIC_WARM_SAMPLE);
+    let mut gen = ClassedHTMLGenerator::new_with_class_style(syntax, ss, ClassStyle::Spaced);
+    for line in LinesWithEndings::from(sample) {
+        let _ = gen.parse_html_for_line_which_includes_newline(line);
+    }
+    let _ = gen.finalize();
+}
+
+/// Warm up language by language, reporting memory after each (used by `--memprobe`).
+pub fn warmup_traced(show: &dyn Fn(&str)) {
+    let ss = syntax_set();
+    show("after SyntaxSet");
+    let _ = syntax_css("light");
+    let _ = syntax_css("dark");
+    show("after css x2");
+    for lang in WARM_LANGS {
+        warm_one(ss, lang);
+        show(&format!("after warm {lang}"));
     }
 }
 
@@ -518,7 +536,7 @@ const HL_FULL_CHARS: usize = 24_000;
 /// Large documents: time budget (ms) for syntax highlighting. Once exceeded, the
 /// remaining code blocks are emitted as escaped plain text (still inside the same
 /// `.code-block` markup) so a 1MB document stays well under 100ms.
-const HL_BUDGET_MS: u64 = 40;
+const HL_BUDGET_MS: u64 = 32;
 /// Large documents: never hand a single gigantic code block to syntect synchronously.
 const HL_JOB_MAX_CHARS: usize = 8_000;
 /// Below this many chars, plain sequential highlighting is faster than spawning threads.
