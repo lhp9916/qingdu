@@ -122,6 +122,16 @@
   <button id="update-later" class="update-btn-ghost" type="button">稍后</button>
 </div>
 
+<div id="find-bar" class="find-bar" hidden role="search" aria-label="在文档内查找">
+  <span class="find-icon" aria-hidden="true"><svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><path d="M20 20l-4-4"/></svg></span>
+  <input id="find-input" class="find-input" type="text" placeholder="在文档中查找…" aria-label="查找内容" autocomplete="off" spellcheck="false">
+  <span id="find-count" class="find-count" aria-live="polite"></span>
+  <button id="find-prev" class="find-btn" type="button" title="上一个 (Shift+Enter / Shift+F3)" aria-label="上一个命中" disabled>‹</button>
+  <button id="find-next" class="find-btn" type="button" title="下一个 (Enter / F3)" aria-label="下一个命中" disabled>›</button>
+  <span class="find-sep" aria-hidden="true"></span>
+  <button id="find-close" class="find-btn" type="button" title="关闭 (Esc)" aria-label="关闭查找">×</button>
+</div>
+
 <div id="toast" class="toast" role="status" aria-live="polite"></div>
 
 <script src="/assets/app.js"></script>

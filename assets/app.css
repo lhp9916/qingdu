@@ -1153,3 +1153,84 @@ body.drag-over .drop-overlay { opacity: 1; }
   transition: color 0.15s ease, background-color 0.15s ease;
 }
 .update-btn-ghost:hover { color: var(--fg); background: var(--hover); }
+
+
+/* ============================================================
+ * v0.2.0 文档内查找 / 阅读位置
+ * ============================================================ */
+.find-bar {
+  position: fixed;
+  top: 10px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 70;
+  display: flex;
+  align-items: center;
+  gap: 3px;
+  max-width: min(560px, calc(100vw - 32px));
+  padding: 4px 6px 4px 12px;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  box-shadow: var(--shadow-md);
+  color: var(--fg);
+}
+.find-bar[hidden] { display: none; }
+.find-icon { display: inline-flex; flex: none; color: var(--fg-muted); }
+.find-input {
+  flex: 1 1 auto;
+  min-width: 80px;
+  width: 220px;
+  height: 28px;
+  padding: 0 4px;
+  border: none;
+  outline: none;
+  background: transparent;
+  color: var(--fg);
+  font: inherit;
+  font-size: 13px;
+}
+.find-input::placeholder { color: var(--fg-faint); }
+.find-count {
+  flex: none;
+  min-width: 38px;
+  padding: 0 2px;
+  text-align: right;
+  font-size: 12px;
+  color: var(--fg-muted);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.find-count.is-empty { color: var(--err); }
+.find-btn {
+  appearance: none;
+  flex: none;
+  width: 26px;
+  height: 26px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+  border: none;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--fg-soft);
+  font-size: 17px;
+  line-height: 1;
+  cursor: pointer;
+}
+.find-btn:hover:not(:disabled) { background: var(--hover); color: var(--fg); }
+.find-btn:disabled { opacity: 0.35; cursor: default; }
+.find-btn:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.find-sep { flex: none; width: 1px; height: 16px; background: var(--border-soft); }
+body.finding .toolbar { transform: translateY(-140%); opacity: 0; pointer-events: none; }
+
+mark.qd-hit { background: var(--mark-bg); color: inherit; border-radius: 2px; padding: 0; }
+mark.qd-hit-current { background: #ffb02e; color: #1f2328; outline: 2px solid #c97a00; outline-offset: 0; border-radius: 2px; }
+:root[data-theme="dark"] mark.qd-hit { background: rgba(255, 212, 0, 0.34); color: inherit; }
+:root[data-theme="dark"] mark.qd-hit-current { background: #ffb02e; color: #1f2328; outline-color: #ffe08a; }
+@media print { .find-bar { display: none !important; } }
+
+::highlight(qd-hit) { background-color: var(--mark-bg); color: inherit; }
+::highlight(qd-hit-current) { background-color: #ffb02e; color: #1f2328; }
+:root[data-theme="dark"] ::highlight(qd-hit) { background-color: rgba(255, 212, 0, 0.34); }

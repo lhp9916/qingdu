@@ -375,3 +375,33 @@
 | 日期 | 版本 | 说明 |
 |---|---|---|
 | 2026-12-18 | v1.0 | 初稿：v1 范围、P0/P1/P2、量化验收（AC-B/P/S/R/C）、明确不做项 |
+
+
+---
+
+## 9. v0.2.0 增量需求：文档内查找 + 阅读位置记忆（2026-12-19，lead 代 @pm 落盘）
+
+### F-11 文档内查找（Ctrl+F）
+- 入口：`Ctrl+F` 打开顶部查找浮层并聚焦输入框（有正文选区则预填）；`Esc` 关闭并清除全部高亮；`F3` / `Enter` 下一个；`Shift+F3` / `Shift+Enter` 上一个；输入防抖 120ms。
+- 范围：只查 `#content` 渲染后的正文文本（含代码块文本，跳过 `.code-bar`、复制按钮、脚注回链箭头等 UI 文本）；忽略大小写；不区分 Markdown 语法。
+- 高亮：**首选 CSS Custom Highlight API**（`CSS.highlights` 注册 `qd-hit` / `qd-hit-current`，不改 DOM、不触发重排，1MB 文档毫秒级完成）；不支持时回退 `mark.qd-hit` / `.qd-hit-current` DOM 包裹。命中总数上限 5000（超出封顶并显示 `5000+` 提示）；无结果提示「无匹配」。
+- 计数：`n/m`（当前/总数），输入变化与上下跳转实时更新；当前命中滚动定位到视口上方约 1/3 处，避开工具栏。
+- 复位：文档 reload / render、打开新文件、关闭查找后清除所有 `mark`（DOM 文本还原逐字符一致）；不改 `#content` 文本内容与 `id`/`href`/大纲结构。
+- 验收：AC-F1 demo.md 搜 `markdown` 命中数与 `#content.innerText` 计数一致；AC-F2 big.md（1MB）输入防抖后到高亮完成 ≤ 100ms（实测全流程 157ms 含 120ms 防抖，搜索≈38ms）；AC-F3 Esc 后无残留高亮（`CSS.highlights` 清空 / `mark` 数为 0）且 DOM 与查找前逐字节一致、复制代码与 scroll-spy 正常。
+
+### F-12 阅读位置记忆
+- 存储：localStorage key `qingdu.pos`，`{ [normPath]: { pct: number(0-100), mtime: number, at: number } }`，最多保留 50 条（LRU）。
+- 记录：滚动（rAF 节流）记 `pct = scrollTop / max(1, scrollHeight - innerHeight) * 100`；切换/打开文档前先落盘当前文档位置。
+- 恢复：`renderDoc` 完成后，若 `pct > 2` 且记录的 `mtime` 与 `Doc.mtime` 相同 → 恢复 `scrollTop` 并重算 outline scroll-spy，toast「已回到上次位置（52%）」约 2.5s；mtime 不同或无记录 → 回顶部、不提示。
+- 复位：与「清空最近记录」互不影响；从 recent 移除该文件时同步删除位置记录；只影响滚动，不改变内容/大纲/高亮输出。
+- 验收：AC-F4 big.md 滚到 50% 关闭重开 → 落点 45–55% 且出现 toast；AC-F5 修改文件 mtime 后重开 → `scrollY === 0`；AC-F6 恢复后 scroll-spy 激活项与手动滚到同位置一致。
+
+### 非功能约束（沿用）
+- 不新增网络请求/遥测；不改 Rust / 协议 / CSP；golden HTML（demo / big 归一化 sha256）保持不变；启动 ≤1.5s、主进程内存增量 ≤10MB、1MB 渲染 ≤100ms 不回退。
+
+### UI 约定（@ui-ux 可细化；默认类名供 @frontend 先用）
+- `.find-bar`（fixed 顶部居中、蛋形、最大宽 520px）、`.find-input`、`.find-count`（`n/m`）、`.find-btn`（上一个/下一个/关闭，带 `aria-label`）、`.find-empty`；`mark.qd-hit`（浅黄/深色透明黄底，不改变字色对比）、`mark.qd-hit-current`（强调底色或描边，浅/深主题对比度 ≥ 4.5:1）；位置提示复用现有 `#toast`。
+
+| 日期 | 版本 | 说明 |
+|---|---|---|
+| 2026-12-19 | v0.2.0 | 增补 F-11 文档内查找、F-12 阅读位置记忆及 AC-F1~F6（lead 代 pm 落盘） |

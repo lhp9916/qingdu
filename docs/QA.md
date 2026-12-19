@@ -232,3 +232,23 @@
 - 实测：demo 2.6–2.7ms（不变）；big 52.9ms（比旧默认 49.5ms 略高 3ms，因覆盖 88%→100% + 确定性；仍远低于 AC<100ms）；解析+生成 17→15ms；exe 3,724,288 字节（3.55MB），0 warning。
 - 回归：tests/sec_check.py 14/14；tests/qa_live.py 54/55（K-01 本机剪贴板环境；O-01 曾偶发 1–2px 边界 flaky，连跑两次通过）；HTML 与旧版全量基线归一化路径后 sha256 一致（demo 34149B、big 3,414,882B）。
 - 未做（留给后续）：warmup 与 WebView2 初始化并行（约 −70ms 启动）、首屏/内存进一步优化。
+
+
+---
+
+## 17. v0.2.0 文档内查找 + 阅读位置记忆（lead 代实现/测试，2026-12-19）
+
+按 PRD §9（F-11 / F-12）实现，仅改前端 `assets/`（`index.html`、`app.css`、`app.js`），Rust / 协议 / CSP 未动。
+
+**实现要点**
+- 查找浮层 `#find-bar`（`.find-bar/.find-input/.find-count/.find-btn`）：`Ctrl+F` 打开并聚焦（有正文选区自动预填）、`Esc` 关闭、`F3/Shift+F3`、`Enter/Shift+Enter`、上一个/下一个按钮、`无匹配` 状态、命中上限 5000 显示 `5000+`；输入防抖 120ms；只扫描 `#content` 可见文本（排除 `.code-bar`/`script`/`style`/`.doc-empty`）；打开时隐藏右上工具栏（`body.finding`），文档切换/reload 自动关闭并清空。
+- 命中高亮：**首选 CSS Custom Highlight API**（`::highlight(qd-hit)` / `::highlight(qd-hit-current)`，零 DOM 变更 → 不重排、Esc 后 DOM 逐字节不变）；不支持时回退 `mark.qd-hit` 包裹。
+- 位置记忆：`qingdu.pos` localStorage（`{normPath: {pct, mtime, at}}`，LRU 50 条）；滚动 rAF + 160ms 尾随写盘；`renderDoc` 切换前落盘旧文档；重开时 `pct > 2 && mtime 相同` 恢复并 toast「已回到上次位置（N%）」，mtime 变化则回顶；从最近打开移除时同步删位置。
+
+**验证（v0.2.0 本地构建）**
+- 新增 `tests/qa_v2.py`（真实窗口 + CDP，临时目录隔离）：**F-01 ~ F-12 共 12/12 PASS**：
+  - demo：Ctrl+F 打开聚焦、命中数 4 与文本扫描一致（`1/4`、高亮 4、当前 1）、next/prev 循环、Enter/Shift+Enter、无匹配禁用、Esc 关闭且 DOM text/innerHTML 逐字节还原、重开保留上次查询、关闭按钮清理；
+  - big.md（1MB / 382 标题）：切换文档重置查找；搜索 `。` 命中 5000 封顶显示 `1/5000+`，输入→高亮完成 **157.5ms**（含 120ms 防抖，搜索≈**37.5ms**，≤100ms 门槛）；
+  - 位置恢复：demo 滚到 50% 重开落点 **49%**、toast「已回到上次位置（50%）」、恢复后 scroll-spy 激活项与手动滚到同位置一致（h-16）；改写文件 mtime 后重开 `scrollY=0` 且无 toast。
+- 回归：`tests/sec_check.py` **14/14**；`tests/qa_live.py` **54/55**（仅 K-01 本机剪贴板被占用；O-04 一次过渡动画 0.39px 边界误报，续跑两次通过）；`--bench` demo 2.7ms / big 52.9ms 不变；golden HTML 未变（渲染管线未动）。
+- exe 3,72x,xxx 字节，0 warning；版本 0.2.0 发布（CI + 内置公钥验签）。

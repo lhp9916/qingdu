@@ -14,6 +14,8 @@
 - 安全：渲染层对原始 HTML 做白名单净化（剥 on* / script / style）、链接 scheme 白名单、CSP `script-src 'self'`、外链交给系统浏览器打开且禁止窗口内导航；`/local` 仅限当前文档目录内的图片（≤32MB）；单文档读取/渲染上限 64MB
 - 数据目录：WebView2 用户数据放在 `%LOCALAPPDATA%\QingDu\WebView2`，更新暂存放在 `%LOCALAPPDATA%\QingDu\update`（随机文件名，安装前在 PowerShell 内再次复核 SHA-256）
 - 自动更新：窗口出来 3 秒后在后台检查（不拖慢启动）；直连 GitHub 失败自动降级到 GH Proxy 镜像（ghfast.top / gh-proxy.com / ghproxy.net，记住上次可用项，可用 `QINGDU_UPDATE_MIRROR` 自定义）；update.json 带 Ed25519 签名 + 安装包 SHA-256 校验；下载完成后右下角点一下「重启更新」即静默安装并重启；便携版只提示去下载页
+- 文档内查找：`Ctrl+F` 浮层（计数 n/m、上一个/下一个、F3/Shift+F3、Enter/Shift+Enter、忽略大小写、命中 5000 封顶）；Esc 关闭后 DOM 原样还原
+- 阅读位置记忆：按文档记住上次滚动位置（`%LOCALAPPDATA%` 同源的 localStorage `qingdu.pos`），重开自动恢复并提示，文件改动后回顶部
 - 最近打开：欢迎页自动记录最近 20 个打开过的文件（去重按最近排序，可单击重开、单条移除、清空），失效文件自动剔除并提示
 - 快捷键：`Ctrl+O` 打开，`Ctrl+R` 重载，`Ctrl+B` 折叠大纲，`Ctrl+=` / `Ctrl+-` / `Ctrl+0` 调字号
 

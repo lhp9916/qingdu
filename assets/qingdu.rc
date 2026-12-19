@@ -2,8 +2,8 @@
 1 ICON "qingdu.ico"
 
 1 VERSIONINFO
-FILEVERSION 0,1,9,0
-PRODUCTVERSION 0,1,9,0
+FILEVERSION 0,2,0,0
+PRODUCTVERSION 0,2,0,0
 FILEFLAGSMASK 0x3fL
 FILEFLAGS 0x0L
 FILEOS 0x40004L
@@ -16,11 +16,11 @@ BEGIN
         BEGIN
             VALUE "CompanyName", "QingDu"
             VALUE "FileDescription", "清读 QingDu — 轻量本地 Markdown 阅读器"
-            VALUE "FileVersion", "0.1.9"
+            VALUE "FileVersion", "0.2.0"
             VALUE "InternalName", "qingdu"
             VALUE "OriginalFilename", "qingdu.exe"
             VALUE "ProductName", "清读 QingDu"
-            VALUE "ProductVersion", "0.1.9"
+            VALUE "ProductVersion", "0.2.0"
         END
     END
     BLOCK "VarFileInfo"
