@@ -1,6 +1,8 @@
 //! Markdown → HTML rendering, outline extraction, stats and syntect CSS.
 
+use std::cell::RefCell;
 use std::collections::HashMap;
+use std::rc::Rc;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::OnceLock;
@@ -10,8 +12,8 @@ use percent_encoding::{utf8_percent_encode, NON_ALPHANUMERIC};
 use pulldown_cmark::{Alignment, CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
 use serde::Serialize;
 use syntect::highlighting::ThemeSet;
-use syntect::html::{css_for_theme_with_class_style, ClassStyle, ClassedHTMLGenerator};
-use syntect::parsing::SyntaxSet;
+use syntect::html::{css_for_theme_with_class_style, ClassStyle};
+use syntect::parsing::{BasicScopeStackOp, ParseState, Scope, ScopeStack, ScopeStackOp, SyntaxSet};
 use syntect::util::LinesWithEndings;
 
 #[derive(Serialize, Clone, Debug)]
@@ -104,20 +106,13 @@ pub fn warmup() {
 }
 
 fn warm_one(ss: &SyntaxSet, lang: &str) {
-    let syntax = ss
-        .find_syntax_by_token(lang)
-        .or_else(|| ss.find_syntax_by_extension(lang))
-        .unwrap_or_else(|| ss.find_syntax_plain_text());
     let sample = WARM_SAMPLES
         .iter()
         .find(|(l, _)| l.eq_ignore_ascii_case(lang))
         .map(|(_, s)| *s)
         .unwrap_or(GENERIC_WARM_SAMPLE);
-    let mut gen = ClassedHTMLGenerator::new_with_class_style(syntax, ss, ClassStyle::Spaced);
-    for line in LinesWithEndings::from(sample) {
-        let _ = gen.parse_html_for_line_which_includes_newline(line);
-    }
-    let _ = gen.finalize();
+    // 走与正式渲染相同的 highlight_code，把该语言的 regex 与本线程的 scope→class 缓存都热起来
+    let _ = highlight_code(sample, lang, ss);
 }
 
 /// Warm up language by language, reporting memory after each (used by `--memprobe`).
@@ -343,15 +338,26 @@ fn adjust_syntax_css_contrast(css: &str, bg: (u8, u8, u8), darken: bool) -> Stri
 }
 
 pub fn escape_html(s: &str, out: &mut String) {
-    for c in s.chars() {
-        match c {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '"' => out.push_str("&quot;"),
-            '\'' => out.push_str("&#39;"),
-            _ => out.push(c),
+    // \u6279\u91CF\u62F7\u8D1D\u975E\u8F6C\u4E49\u7247\u6BB5\uFF08\u8F93\u51FA\u4E0E\u9010\u5B57\u7B26\u7248\u5B8C\u5168\u4E00\u81F4\uFF0C\u4F46\u957F\u6587\u672C\u5FEB\u5F97\u591A\uFF09
+    let b = s.as_bytes();
+    let mut last = 0usize;
+    for (i, &ch) in b.iter().enumerate() {
+        let rep = match ch {
+            b'&' => "&amp;",
+            b'<' => "&lt;",
+            b'>' => "&gt;",
+            b'"' => "&quot;",
+            b'\'' => "&#39;",
+            _ => continue,
+        };
+        if last < i {
+            out.push_str(&s[last..i]);
         }
+        out.push_str(rep);
+        last = i + 1;
+    }
+    if last < s.len() {
+        out.push_str(&s[last..]);
     }
 }
 
@@ -730,11 +736,78 @@ fn highlight_code(code: &str, token: &str, ss: &SyntaxSet) -> String {
         Some(s) => s,
         None => return escaped(code),
     };
-    let mut gen = ClassedHTMLGenerator::new_with_class_style(syntax, ss, ClassStyle::Spaced);
+    let mut parse_state = ParseState::new(syntax);
+    let mut stack = ScopeStack::new();
+    let mut html = String::with_capacity(code.len() * 2 + 64);
+    let mut open_spans: isize = 0;
     for line in LinesWithEndings::from(code) {
-        let _ = gen.parse_html_for_line_which_includes_newline(line);
+        if let Ok(ops) = parse_state.parse_line(line, ss) {
+            let (formatted, delta) = classed_spans(line, &ops, &mut stack);
+            open_spans += delta;
+            html.push_str(&formatted);
+        }
     }
-    gen.finalize()
+    for _ in 0..open_spans {
+        html.push_str("</span>");
+    }
+    html
+}
+
+thread_local! {
+    static SCOPE_CLASSES: RefCell<HashMap<Scope, Rc<str>>> = RefCell::new(HashMap::new());
+}
+
+/// \u4E00\u4E2A Scope \u5728 ClassStyle::Spaced \u4E0B\u5BF9\u5E94\u7684 class \u6587\u672C\uFF08\u539F\u5B50\u540D\u4EE5\u7A7A\u683C\u8FDE\u63A5\uFF09\u3002
+/// \u6309\u7EBF\u7A0B\u7F13\u5B58\uFF1A\u672A\u547D\u4E2D\u65F6\u624D\u8D70 syntect\uFF08\u5185\u90E8\u4F1A\u9501\u5168\u5C40 SCOPE_REPO\uFF09\uFF1B\u547D\u4E2D\u540E\u4E0D\u518D\u62A2\u9501\u3002
+fn scope_classes_into(scope: Scope, out: &mut String) {
+    SCOPE_CLASSES.with(|cell| {
+        let mut map = cell.borrow_mut();
+        if let Some(v) = map.get(&scope) {
+            out.push_str(v);
+            return;
+        }
+        let joined: Rc<str> = scope.build_string().replace('.', " ").into();
+        out.push_str(&joined);
+        map.insert(scope, joined);
+    });
+}
+
+/// \u4E0E syntect::html::line_tokens_to_classed_spans \u9010\u5B57\u8282\u4E00\u81F4\uFF0C
+/// \u4F46 scope\u2192class \u8D70\u7EBF\u7A0B\u672C\u5730\u7F13\u5B58\uFF0C\u907F\u514D\u6BCF token \u62A2\u5168\u5C40\u9501\uFF08\u8FD9\u662F\u5E76\u884C\u9AD8\u4EAE\u7684\u4E3B\u8981\u74F6\u9888\uFF09\u3002
+fn classed_spans(line: &str, ops: &[(usize, ScopeStackOp)], stack: &mut ScopeStack) -> (String, isize) {
+    let mut s = String::with_capacity(line.len() + ops.len() * 8);
+    let mut cur = 0usize;
+    let mut delta = 0isize;
+    let mut span_empty = false;
+    let mut span_start = 0usize;
+    for &(i, ref op) in ops {
+        if i > cur {
+            span_empty = false;
+            escape_html(&line[cur..i], &mut s);
+            cur = i;
+        }
+        let _ = stack.apply_with_hook(op, |basic, _| match basic {
+            BasicScopeStackOp::Push(scope) => {
+                span_start = s.len();
+                span_empty = true;
+                s.push_str("<span class=\"");
+                scope_classes_into(scope, &mut s);
+                s.push_str("\">");
+                delta += 1;
+            }
+            BasicScopeStackOp::Pop => {
+                if !span_empty {
+                    s.push_str("</span>");
+                } else {
+                    s.truncate(span_start);
+                }
+                delta -= 1;
+                span_empty = false;
+            }
+        });
+    }
+    escape_html(&line[cur..], &mut s);
+    (s, delta)
 }
 
 struct CodeJob {
@@ -742,26 +815,48 @@ struct CodeJob {
     code: String,
 }
 
-/// Documents whose fenced code totals at most this many chars are always fully
-/// syntax-highlighted (no time cap), so ordinary articles look perfect.
+/// \u56F4\u680F\u4EE3\u7801\u603B\u5B57\u7B26 \u2264 \u6B64\u503C\uFF1A\u5168\u90E8\u9AD8\u4EAE\uFF08\u666E\u901A\u6587\u7AE0\uFF09\u3002
 const HL_FULL_CHARS: usize = 24_000;
-/// Large documents: time budget (ms) for syntax highlighting. Once exceeded, the
-/// remaining code blocks are emitted as escaped plain text (still inside the same
-/// `.code-block` markup) so a 1MB document stays well under 100ms.
-const HL_BUDGET_MS: u64 = 32;
-/// Large documents: never hand a single gigantic code block to syntect synchronously.
+/// \u5927\u6587\u6863\u7684\u786E\u5B9A\u6027\u9AD8\u4EAE\u4E0A\u9650\uFF08\u6309\u6587\u6863\u987A\u5E8F\u7D2F\u8BA1\u5B57\u7B26\u6570\uFF09\uFF1A\u8D85\u8FC7\u540E\u5176\u4F59\u4EE3\u7801\u5757\u8F93\u51FA\u7EAF\u6587\u672C\u3002
+/// \u53D6\u4EE3\u65E7\u7684\u5899\u949F\u9884\u7B97\u2014\u2014\u540C\u6837\u7684\u8F93\u5165\u6C38\u8FDC\u5F97\u5230\u540C\u6837\u7684\u8F93\u51FA\uFF0C\u4E0D\u518D\u968F\u673A\u5668\u5FEB\u6162\u6296\u52A8\u3002
+const HL_MAX_CHARS: usize = 150_000;
+/// \u5927\u6587\u6863\u91CC\u5355\u5757\u8D85\u8FC7\u6B64\u5B57\u7B26\u6570\u4E0D\u505A\u8BED\u6CD5\u9AD8\u4EAE\uFF08\u76F4\u63A5\u8F6C\u4E49\u8F93\u51FA\uFF09\u3002
 const HL_JOB_MAX_CHARS: usize = 8_000;
-/// Below this many chars, plain sequential highlighting is faster than spawning threads.
+/// \u5C0F\u6587\u6863\u4F4E\u4E8E\u6B64\u5B57\u7B26\u6570\u76F4\u63A5\u987A\u5E8F\u9AD8\u4EAE\uFF0C\u4E0D\u8D77\u7EBF\u7A0B\u3002
 const HL_PARALLEL_MIN_CHARS: usize = 4_000;
 
 fn plain_code(code: &str) -> String {
     escaped(code)
 }
 
-/// Highlight every code block of a document. Small documents are highlighted
-/// sequentially in full; large ones are spread across CPU cores under a time
-/// budget (syntect's fancy-regex backend takes a global scope lock, so scaling
-/// is modest — the budget is what guarantees the latency ceiling).
+/// \u6309\u6587\u6863\u987A\u5E8F\u51B3\u5B9A\u54EA\u4E9B\u4EE3\u7801\u5757\u9700\u8981\u9AD8\u4EAE\uFF08\u786E\u5B9A\u6027\uFF0C\u4E0E\u673A\u5668\u6027\u80FD\u65E0\u5173\uFF09\u3002
+fn plan_highlight(jobs: &[CodeJob]) -> Vec<bool> {
+    let total: usize = jobs.iter().map(|j| j.code.len()).sum();
+    if total <= HL_FULL_CHARS {
+        return vec![true; jobs.len()];
+    }
+    let mut plan = vec![false; jobs.len()];
+    let mut used = 0usize;
+    let mut exhausted = false;
+    for (i, j) in jobs.iter().enumerate() {
+        let n = j.code.len();
+        if exhausted || n > HL_JOB_MAX_CHARS {
+            continue;
+        }
+        if used + n > HL_MAX_CHARS {
+            exhausted = true;
+            continue;
+        }
+        used += n;
+        plan[i] = true;
+    }
+    plan
+}
+
+/// Highlight every code block of a document. Small documents are all highlighted;
+/// large ones use a deterministic character budget and are spread across CPU cores
+/// (each worker keeps its own scope\u2192class cache so threads do not serialise on
+/// syntect's global scope repository).
 fn highlight_jobs(jobs: &[CodeJob], ss: &'static SyntaxSet) -> Vec<String> {
     let n = jobs.len();
     let mut outputs: Vec<String> = vec![String::new(); n];
@@ -770,50 +865,40 @@ fn highlight_jobs(jobs: &[CodeJob], ss: &'static SyntaxSet) -> Vec<String> {
     }
     let t0 = Instant::now();
     let total_chars: usize = jobs.iter().map(|j| j.code.len()).sum();
-    let budget_ms = std::env::var("QINGDU_HL_BUDGET_MS")
-        .ok()
-        .and_then(|v| v.parse::<u64>().ok())
-        .unwrap_or(HL_BUDGET_MS);
-    // Only very large documents get the time cap / per-block cap.
-    let large = total_chars > HL_FULL_CHARS;
-    let deadline = t0 + std::time::Duration::from_millis(if large { budget_ms } else { u64::MAX / 2 });
-    let avail = std::thread::available_parallelism().map(|p| p.get()).unwrap_or(1);
-    let threads = avail.min(n).min(16);
+    let plan = plan_highlight(jobs);
+    let planned: Vec<usize> = (0..n).filter(|&i| plan[i]).collect();
     let mut highlighted_chars = 0u64;
     let mut highlighted_blocks = 0u64;
-
-    if threads <= 1 || total_chars < HL_PARALLEL_MIN_CHARS || n <= 8 {
-        for (job, slot) in jobs.iter().zip(outputs.iter_mut()) {
-            let over_budget = large && Instant::now() >= deadline;
-            if over_budget || (large && job.code.len() > HL_JOB_MAX_CHARS) {
-                *slot = plain_code(&job.code);
-            } else {
-                *slot = highlight_code(&job.code, &lang_token(&job.lang_info), ss);
-                highlighted_chars += job.code.len() as u64;
-                highlighted_blocks += 1;
-            }
+    // QINGDU_HL_THREADS \u4EC5\u7528\u4E8E\u6027\u80FD\u8BCA\u65AD/\u57FA\u51C6\uFF08\u9ED8\u8BA4\u7528\u5168\u90E8\u53EF\u7528\u6838\uFF09
+    let avail = std::env::var("QINGDU_HL_THREADS")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .filter(|&v| v >= 1)
+        .unwrap_or_else(|| std::thread::available_parallelism().map(|p| p.get()).unwrap_or(1));
+    let threads = avail.min(planned.len().max(1)).min(16);
+    if threads <= 1 || total_chars < HL_PARALLEL_MIN_CHARS || planned.len() <= 8 {
+        for &i in &planned {
+            outputs[i] = highlight_code(&jobs[i].code, &lang_token(&jobs[i].lang_info), ss);
+            highlighted_chars += jobs[i].code.len() as u64;
+            highlighted_blocks += 1;
         }
     } else {
         let next = AtomicU64::new(0);
-        let parts: Vec<Vec<(usize, String, bool)>> = std::thread::scope(|scope| {
+        let planned_ref = &planned;
+        let parts: Vec<Vec<(usize, String)>> = std::thread::scope(|scope| {
             let mut handles = Vec::with_capacity(threads);
             for _ in 0..threads {
                 let next = &next;
                 handles.push(scope.spawn(move || {
-                    let mut local: Vec<(usize, String, bool)> = Vec::new();
+                    let mut local: Vec<(usize, String)> = Vec::new();
                     loop {
-                        let i = next.fetch_add(1, Ordering::Relaxed) as usize;
-                        if i >= n {
+                        let k = next.fetch_add(1, Ordering::Relaxed) as usize;
+                        if k >= planned_ref.len() {
                             break;
                         }
-                        let job = &jobs[i];
-                        let late = large && Instant::now() >= deadline;
-                        if late || (large && job.code.len() > HL_JOB_MAX_CHARS) {
-                            local.push((i, plain_code(&job.code), false));
-                        } else {
-                            let html = highlight_code(&job.code, &lang_token(&job.lang_info), ss);
-                            local.push((i, html, true));
-                        }
+                        let i = planned_ref[k];
+                        let html = highlight_code(&jobs[i].code, &lang_token(&jobs[i].lang_info), ss);
+                        local.push((i, html));
                     }
                     local
                 }));
@@ -824,13 +909,16 @@ fn highlight_jobs(jobs: &[CodeJob], ss: &'static SyntaxSet) -> Vec<String> {
                 .collect()
         });
         for part in parts {
-            for (i, html, did_hl) in part {
-                if did_hl {
-                    highlighted_chars += jobs[i].code.len() as u64;
-                    highlighted_blocks += 1;
-                }
+            for (i, html) in part {
+                highlighted_chars += jobs[i].code.len() as u64;
+                highlighted_blocks += 1;
                 outputs[i] = html;
             }
+        }
+    }
+    for (i, slot) in outputs.iter_mut().enumerate() {
+        if !plan[i] {
+            *slot = plain_code(&jobs[i].code);
         }
     }
     HL_NANOS.fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
@@ -858,9 +946,9 @@ struct Writer<'a> {
 }
 
 impl<'a> Writer<'a> {
-    fn new(base_dir: Option<&'a Path>) -> Self {
+    fn new(base_dir: Option<&'a Path>, cap: usize) -> Self {
         Writer {
-            out: String::with_capacity(16 * 1024),
+            out: String::with_capacity(cap),
             base_dir,
             outline: Vec::new(),
             heading_count: 0,
@@ -1054,7 +1142,7 @@ pub fn render_markdown(text: &str, base_dir: Option<&Path>) -> RenderOutput {
     let hl = highlight_jobs(&jobs, ss);
 
     // Pass 3: emit HTML in document order.
-    let mut w = Writer::new(base_dir);
+    let mut w = Writer::new(base_dir, text.len().saturating_mul(4).saturating_add(4096));
     for (ev_idx, event) in events.into_iter().enumerate() {
         // While inside an image, collect its alt text and swallow inner markup.
         if let Some((_, _, ref mut alt)) = w.image {
