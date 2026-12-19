@@ -123,3 +123,19 @@
 - 新增 IPC `open-path`（Rust 读取并切换当前文档、重启监听、更新标题；失败回推 `open-failed` 让前端移除该条并 toast）。
 - 实测（CDP）：启动 demo.md → 记录 1 条；`open-path second.md` → 当前切换到 second.md，记录顺序 [second.md, demo.md]；打开不存在路径 → toast「文件不存在或无法打开：missing.md」，不产生脏记录；无参重启后欢迎页显示 2 条并可点击重开（截图 `docs/shots/12-welcome-recent.png`）；注入 22 条后刷新 → 渲染 20 行、「共 20 条」；点「清空记录」→ 列表隐藏、localStorage 清空。
 - 回归：`tests/qa_live.py` 55/55 PASS；构建 2,313,216 字节（2.21MB）。
+
+
+---
+
+## 12. v0.1.6 自动更新验证（2026-12-19）
+
+**设计**：启动不阻塞（窗口先出，JS 收到 app-info 后 `setTimeout` 3 秒才发 `check-update`，后台线程做网络）；检查 `releases/latest/download/update.json`（带 Ed25519 签名的信封：`{v,payload(base64),sig(hex)}`，公钥内置于程序，CI 用 Secret `UPDATE_SIGNING_KEY` 签名）；候选前缀顺序 = 环境变量 `QINGDU_UPDATE_MIRROR` → 上次成功的镜像（localStorage 记忆）→ 直连 GitHub → `ghfast.top` / `gh-proxy.com` / `ghproxy.net`；单次连接超时 4s；自动检查 24h 内最多一次（localStorage `qingdu.update`），已选「稍后」的版本不再自动提示；仅安装版（exe 旁有 `unins000.exe`）自动下载安装，便携版只显示「发现新版本 / 去下载」（走系统浏览器打开 GitHub Release 页）。下载流式写 `%TEMP%\qingdu-update\` 并校验大小 + SHA-256；就绪后右下角提示条「vX 已下载好 [重启更新] [稍后]」，点重启更新由临时 PowerShell（UTF-8 BOM，兼容中文路径）等本进程退出后静默运行 `/VERYSILENT /SUPPRESSMSUBOXES(拼写以代码为准) /NORESTART /CURRENTUSER /CLOSEAPPLICATIONS /DIR=<当前目录>` 并重新启动。
+
+**本地验证（本地 HTTP 源 + 同一签名密钥 + 假安装包）**：
+- 正常流程 `--update-probe`：checking → found(v0.1.7, autoInstall=true) → downloading → **ready**；下载文件与源逐字节一致（184,320 字节），再次检查走「已下载且校验通过则复用」，直接 ready。
+- 篡改签名 → `update-error: 更新清单签名校验失败`；篡改 SHA-256（重新签名）→ 各候选均校验失败后报校验错误；版本相同（0.1.5/0.1.6）→ `update-none`；非安装版 → `update-found autoInstall=false`（不下载）。
+- 界面（CDP 驱动真实 WebView2，env 指向本地 update.json）：欢迎页底部显示 `v0.1.6 · 检查更新`；启动约 3 秒后自动检查并显示右下角提示条「v0.1.7 已下载好」；点「稍后」→ 提示条隐藏、`qingdu.update.skipped=0.1.7`；点「检查更新」→ 行内显示「v0.1.7 已就绪」并再次弹出提示条；全程 JS 报错 0。截图 `screenshots/07-update-pill.png`。
+- 安装脚本机制（等旧进程退出 → 带引号 `/DIR` 路径静默安装 → 重新拉起）用「假旧进程 3 秒退出 + 假安装器 .bat + 假新程序」在含中文与空格的目录实测：4.8s 完成、顺序与参数正确。
+- 回归：`tests/qa_live.py` 54/55 —— 唯一失败 K-01（复制按钮->剪贴板比对）经排查为本机 Windows 剪贴板被占用（测试时连 PowerShell 自带 `Set-Clipboard` 都报「所请求的剪贴板操作失败」、`Get-Clipboard` 报错），并非程序回归；v0.1.4/v0.1.5 同脚本同一断言均为 PASS。
+- 性能：v0.1.6 exe 3,699,640 字节（3.53MB，含 rustls TLS + Ed25519 + SHA-256）；`--bench` demo.md 2.8ms、big.md 50.3ms；自动更新在窗口显示 3 秒后才启动后台线程，启动路径无新增同步 IO。
+- CI：release 工作流新增 `update.json` 签名步骤（`pip install pynacl` + `scripts/make_update_manifest.py`），作为 Release 资产上传。

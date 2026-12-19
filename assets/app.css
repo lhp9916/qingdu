@@ -1057,3 +1057,99 @@ body.drag-over .drop-overlay { opacity: 1; }
 }
 .recent-row:hover .recent-remove, .recent-remove:focus-visible { opacity: 1; }
 .recent-remove:hover { color: var(--err); background: var(--hover); }
+
+/* 欢迎页底部：版本 / 检查更新 */
+.welcome-foot {
+  margin-top: 18px;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--fg-faint);
+}
+.welcome-foot-sep { opacity: 0.6; }
+.link-btn {
+  appearance: none;
+  border: none;
+  background: transparent;
+  padding: 1px 2px;
+  font-size: inherit;
+  font-family: inherit;
+  color: var(--fg-muted);
+  cursor: pointer;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+  text-decoration-color: var(--border);
+  border-radius: 4px;
+  transition: color 0.15s ease;
+}
+.link-btn:hover { color: var(--accent); text-decoration-color: currentColor; }
+.link-btn:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.link-btn[hidden] { display: none; }
+.update-inline { color: var(--fg-muted); }
+
+/* 右下角更新提示条 */
+.update-pill {
+  position: fixed;
+  right: 22px;
+  bottom: 76px;
+  z-index: 70;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 10px 8px 14px;
+  border-radius: 999px;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  box-shadow: var(--shadow-md);
+  font-size: 13px;
+  color: var(--fg);
+  animation: update-pill-in 0.24s ease both;
+}
+.update-pill[hidden] { display: none; }
+@keyframes update-pill-in {
+  from { opacity: 0; transform: translateY(10px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+.update-pill-dot {
+  flex: none;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--ok);
+  box-shadow: 0 0 0 3px rgba(26, 127, 55, 0.16);
+}
+.update-pill-text { font-weight: 600; white-space: nowrap; }
+.update-btn-primary {
+  appearance: none;
+  border: none;
+  border-radius: 999px;
+  padding: 6px 14px;
+  background: var(--accent);
+  color: #fff;
+  font-size: 12.5px;
+  font-weight: 600;
+  font-family: inherit;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: filter 0.15s ease, transform 0.1s ease;
+}
+.update-btn-primary:hover { filter: brightness(1.08); }
+.update-btn-primary:active { transform: translateY(0.5px); }
+.update-btn-primary:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.update-btn-ghost {
+  appearance: none;
+  border: none;
+  background: transparent;
+  border-radius: 999px;
+  padding: 6px 8px;
+  font-size: 12.5px;
+  font-family: inherit;
+  color: var(--fg-muted);
+  cursor: pointer;
+  white-space: nowrap;
+  transition: color 0.15s ease, background-color 0.15s ease;
+}
+.update-btn-ghost:hover { color: var(--fg); background: var(--hover); }

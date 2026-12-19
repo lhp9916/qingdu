@@ -21,6 +21,22 @@
   var MAX_DROP_BYTES = 32 * 1024 * 1024;
   var STORE_RECENT = 'qingdu.recent';
   var RECENT_MAX = 20;      // 存储上限：保留最近 20 个打开过的文件（欢迎页可按时间滚动查看）
+  var STORE_UPDATE = 'qingdu.update';
+  var UPDATE_AUTO_DELAY_MS = 3000;                       // 窗口出来后再后台检查，不拖慢启动
+  var UPDATE_CHECK_INTERVAL_MS = 24 * 60 * 60 * 1000;    // 自动检查最多 24 小时一次
+
+  var upd = {
+    version: '',
+    installed: false,
+    checked: false,
+    busy: false,
+    lastCheck: 0,
+    skipped: '',
+    mirror: '',
+    notesUrl: '',
+    readyVersion: '',
+    autoTimer: 0
+  };
 
   var REDUCE_MOTION = false;
   try {
@@ -91,6 +107,60 @@
       // 最近打开里的文件被移动/删除了：从记录中移除并提示
       removeRecent(msg.path);
       toast('文件不存在或无法打开：' + baseName(msg.path || ''));
+      return;
+    }
+    if (type === 'app-info') {
+      upd.version = String(msg.version || '');
+      upd.installed = !!msg.installed;
+      var verEl = $('app-version');
+      if (verEl) verEl.textContent = upd.version ? 'v' + upd.version : '清读';
+      loadUpdMeta();
+      if (upd.autoTimer) clearTimeout(upd.autoTimer);
+      upd.autoTimer = setTimeout(maybeAutoUpdateCheck, UPDATE_AUTO_DELAY_MS);
+      return;
+    }
+    if (type === 'update-checking') return;
+    if (type === 'update-none') {
+      upd.busy = false;
+      upd.lastCheck = Date.now();
+      persistUpd();
+      if (msg.manual) setUpdateInline('已是最新版本 v' + (msg.version || upd.version));
+      return;
+    }
+    if (type === 'update-found') {
+      upd.busy = true;
+      upd.notesUrl = msg.notesUrl || '';
+      if (typeof msg.mirror === 'string') upd.mirror = msg.mirror;
+      if (!msg.autoInstall) {
+        // 便携版 / 非安装版：不自动替换，只提示并给出「去下载」
+        upd.busy = false;
+        upd.lastCheck = Date.now();
+        persistUpd();
+        var dl = $('update-download-link');
+        if (dl) dl.hidden = false;
+        if (msg.manual) setUpdateInline('发现新版本 v' + msg.version);
+        else toast('发现新版本 v' + msg.version + '，可在欢迎页底部下载');
+        return;
+      }
+      if (msg.manual) setUpdateInline('发现新版本 v' + msg.version + '，正在下载…');
+      return;
+    }
+    if (type === 'update-downloading') {
+      if (msg.manual) setUpdateInline('正在下载 v' + msg.version + '…');
+      return;
+    }
+    if (type === 'update-ready') {
+      upd.busy = false;
+      upd.lastCheck = Date.now();
+      if (typeof msg.mirror === 'string') upd.mirror = msg.mirror;
+      persistUpd();
+      if (msg.manual) setUpdateInline('v' + msg.version + ' 已就绪');
+      if (msg.version && (msg.manual || msg.version !== upd.skipped)) showUpdatePill(msg.version);
+      return;
+    }
+    if (type === 'update-error') {
+      upd.busy = false;
+      if (msg.manual) setUpdateInline('检查更新失败，请稍后再试');
       return;
     }
     if (type === 'noop') return; // 取消打开 / 无可重载内容：静默忽略
@@ -849,6 +919,50 @@
     ipc({ type: 'open-path', path: path });
   }
 
+  /* ============================================================
+   * 自动更新（前端调度与提示；网络/校验/安装在 Rust 后台线程）
+   * ============================================================ */
+  function loadUpdMeta() {
+    try {
+      var o = JSON.parse(localStorage.getItem(STORE_UPDATE) || '{}') || {};
+      upd.lastCheck = Number(o.lastCheck) || 0;
+      upd.skipped = typeof o.skipped === 'string' ? o.skipped : '';
+      upd.mirror = typeof o.mirror === 'string' ? o.mirror : '';
+    } catch (err) {}
+  }
+  function persistUpd() {
+    try {
+      localStorage.setItem(STORE_UPDATE, JSON.stringify({ lastCheck: upd.lastCheck, skipped: upd.skipped, mirror: upd.mirror }));
+    } catch (err) {}
+  }
+  function setUpdateInline(text) {
+    var el = $('update-inline');
+    if (el) el.textContent = text || '';
+  }
+  function hideUpdatePill() {
+    var pill = $('update-pill');
+    if (pill) pill.hidden = true;
+  }
+  function showUpdatePill(version) {
+    upd.readyVersion = version;
+    var txt = $('update-pill-text');
+    if (txt) txt.textContent = 'v' + version + ' 已下载好';
+    var pill = $('update-pill');
+    if (pill) pill.hidden = false;
+  }
+  function requestUpdateCheck(manual) {
+    if (upd.busy) return;
+    upd.busy = true;
+    if (manual) setUpdateInline('正在检查更新…');
+    ipc({ type: 'check-update', manual: !!manual, mirror: upd.mirror || '', skipped: upd.skipped || '' });
+  }
+  function maybeAutoUpdateCheck() {
+    if (upd.checked) return;
+    upd.checked = true;
+    if (Date.now() - upd.lastCheck < UPDATE_CHECK_INTERVAL_MS) return;
+    requestUpdateCheck(false);
+  }
+
   function toast(text, ms) {
     var t = $('toast');
     if (!t) return;
@@ -933,6 +1047,19 @@
     on('btn-font-dec', 'click', function () { applyFont(state.fontSize - 1, true); });
     on('btn-font-inc', 'click', function () { applyFont(state.fontSize + 1, true); });
     on('recent-clear', 'click', function () { clearRecent(); });
+    on('check-update', 'click', function () { requestUpdateCheck(true); });
+    on('update-restart', 'click', function () {
+      setUpdateInline('正在重启并安装更新…');
+      ipc({ type: 'install-update' });
+    });
+    on('update-later', 'click', function () {
+      if (upd.readyVersion) { upd.skipped = upd.readyVersion; persistUpd(); }
+      hideUpdatePill();
+      setUpdateInline('');
+    });
+    on('update-download-link', 'click', function () {
+      ipc({ type: 'open-url', url: upd.notesUrl || 'https://github.com/lhp9916/qingdu/releases/latest' });
+    });
     var recentList = $('recent-list');
     if (recentList) {
       recentList.addEventListener('click', function (e) {

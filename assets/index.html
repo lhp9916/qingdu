@@ -110,6 +110,13 @@
         <div class="shortcut"><kbd>Ctrl</kbd><kbd>0</kbd><span>恢复默认字号</span></div>
         <div class="shortcut"><kbd>Ctrl</kbd><kbd>R</kbd><span>重新加载文档</span></div>
       </div>
+      <div class="welcome-foot">
+        <span id="app-version">清读</span>
+        <span class="welcome-foot-sep">·</span>
+        <button id="check-update" class="link-btn" type="button">检查更新</button>
+        <button id="update-download-link" class="link-btn" type="button" hidden>去下载</button>
+        <span id="update-inline" class="update-inline" role="status" aria-live="polite"></span>
+      </div>
     </div>
   </section>
 
@@ -130,6 +137,13 @@
     <div class="drop-title">松开以打开文档</div>
     <div class="drop-sub">支持 .md / .markdown / .txt</div>
   </div>
+</div>
+
+<div id="update-pill" class="update-pill" hidden role="status" aria-live="polite">
+  <span class="update-pill-dot" aria-hidden="true"></span>
+  <span id="update-pill-text" class="update-pill-text"></span>
+  <button id="update-restart" class="update-btn-primary" type="button">重启更新</button>
+  <button id="update-later" class="update-btn-ghost" type="button">稍后</button>
 </div>
 
 <div id="toast" class="toast" role="status" aria-live="polite"></div>

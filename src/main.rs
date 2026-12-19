@@ -4,6 +4,7 @@
 
 mod protocol;
 mod render;
+mod update;
 
 /// The statically linked WebView2 loader (MSVC object code) references the MSVC
 /// CRT stack-cookie symbols. Supply them so the GNU target can link it directly.
@@ -96,6 +97,8 @@ pub struct AppState {
     pub watcher: Option<RecommendedWatcher>,
     /// Raw bytes of the last successfully rendered version of `current_path`.
     pub last_bytes: Vec<u8>,
+    /// Path of a downloaded, verified Setup installer ready to be launched.
+    pub ready_update: Option<std::path::PathBuf>,
 }
 
 impl AppState {
@@ -106,6 +109,7 @@ impl AppState {
             current_path: None,
             watcher: None,
             last_bytes: Vec::new(),
+            ready_update: None,
         }
     }
 }
@@ -115,6 +119,8 @@ enum UserEvent {
     Ipc(String),
     /// Debounced file-system change for the currently open document.
     FileChanged,
+    /// Background updater event to forward to the page.
+    Update(Value),
 }
 
 fn main() {
@@ -128,6 +134,11 @@ fn main() {
     // Hidden helper: `qingdu --memprobe` reports process memory after each startup stage.
     if args.first().map(|a| a == "--memprobe").unwrap_or(false) {
         run_memprobe();
+        return;
+    }
+    // Hidden self-test: `qingdu --update-probe [manifest-url]` runs the updater flow synchronously.
+    if args.first().map(|a| a == "--update-probe").unwrap_or(false) {
+        update::probe(args.get(1).map(|s| s.as_str()));
         return;
     }
 
@@ -214,6 +225,18 @@ fn main() {
                     if handle_ipc(&raw, &state, wv, win, &proxy) {
                         *control_flow = ControlFlow::Exit;
                     }
+                }
+            }
+            Event::UserEvent(UserEvent::Update(payload)) => {
+                if payload.get("type").and_then(|v| v.as_str()) == Some("update-ready") {
+                    if let Some(p) = payload.get("path").and_then(|v| v.as_str()) {
+                        if let Ok(mut st) = state.lock() {
+                            st.ready_update = Some(PathBuf::from(p));
+                        }
+                    }
+                }
+                if let Some(wv) = webview.as_ref() {
+                    notify(wv, payload);
                 }
             }
             Event::UserEvent(UserEvent::FileChanged) => {
@@ -482,12 +505,67 @@ fn handle_ipc(
     let ty = msg.get("type").and_then(|v| v.as_str()).unwrap_or("");
     match ty {
         "ready" => {
+            notify(
+                webview,
+                json!({
+                    "type": "app-info",
+                    "version": update::APP_VERSION,
+                    "installed": update::is_installed(),
+                }),
+            );
             let has = state
                 .lock()
                 .map(|s| s.current.is_some())
                 .unwrap_or(false);
             if has {
                 notify(webview, json!({ "type": "current" }));
+            }
+            false
+        }
+        "check-update" => {
+            let manual = msg.get("manual").and_then(|v| v.as_bool()).unwrap_or(false);
+            let mirror = msg
+                .get("mirror")
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            let skipped = msg
+                .get("skipped")
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            let proxy = proxy.clone();
+            update::spawn_check(
+                move |ev| {
+                    let _ = proxy.send_event(UserEvent::Update(ev));
+                },
+                manual,
+                mirror,
+                skipped,
+            );
+            false
+        }
+        "install-update" => {
+            let ready = state.lock().ok().and_then(|s| s.ready_update.clone());
+            match ready {
+                Some(path) if path.exists() => {
+                    if update::launch_installer(&path) {
+                        true
+                    } else {
+                        notify(webview, json!({ "type": "update-error", "manual": true, "message": "无法启动安装程序" }));
+                        false
+                    }
+                }
+                _ => {
+                    notify(webview, json!({ "type": "update-error", "manual": true, "message": "更新包不存在，请重新检查更新" }));
+                    false
+                }
+            }
+        }
+        "open-url" => {
+            let url = msg.get("url").and_then(|v| v.as_str()).unwrap_or("");
+            if update::open_in_browser(url) {
+                notify(webview, json!({ "type": "noop" }));
             }
             false
         }
