@@ -19,6 +19,8 @@
   var COPY_RESET_MS = 1200;
   var TEXT_EXT_RE = /\.(md|markdown|mdown|mkd|mkdn|mdwn|txt)$/i;
   var MAX_DROP_BYTES = 32 * 1024 * 1024;
+  var STORE_RECENT = 'qingdu.recent';
+  var RECENT_MAX = 20;      // 存储上限：保留最近 20 个打开过的文件（欢迎页可按时间滚动查看）
 
   var REDUCE_MOTION = false;
   try {
@@ -85,6 +87,12 @@
     var type = msg.type;
     if (type === 'current') return loadCurrent();
     if (type === 'render-done') return loadResult(msg.reqId);
+    if (type === 'open-failed') {
+      // 最近打开里的文件被移动/删除了：从记录中移除并提示
+      removeRecent(msg.path);
+      toast('文件不存在或无法打开：' + baseName(msg.path || ''));
+      return;
+    }
     if (type === 'noop') return; // 取消打开 / 无可重载内容：静默忽略
   }
 
@@ -135,6 +143,7 @@
     var keepScroll = samePath ? (window.scrollY || document.documentElement.scrollTop || 0) : 0;
 
     state.doc = doc;
+    if (doc.path) addRecent(doc.path, doc.name || '');
     document.body.classList.remove('booting');
     document.body.classList.add('has-doc');
 
@@ -252,6 +261,7 @@
     var foot = $('doc-footer');
     if (foot) { foot.hidden = true; foot.textContent = ''; }
     buildOutline([]);
+    renderRecent();
     if (window.scrollY || window.pageYOffset) window.scrollTo(0, 0);
     scheduleScrollUI();
   }
@@ -722,6 +732,123 @@
     });
   }
 
+  /* ============================================================
+   * 最近打开（历史记录，存 localStorage：最多最近 20 条，MRU 去重）
+   * ============================================================ */
+  function baseName(p) {
+    var s = String(p || '').replace(/[\\/]+$/, '');
+    var i = Math.max(s.lastIndexOf('\\'), s.lastIndexOf('/'));
+    return i >= 0 ? s.slice(i + 1) : s;
+  }
+  function normPath(p) { return String(p || '').replace(/\\/g, '/').toLowerCase(); }
+  function loadRecent() {
+    try {
+      var raw = localStorage.getItem(STORE_RECENT);
+      var arr = raw ? JSON.parse(raw) : [];
+      if (!Array.isArray(arr)) return [];
+      var out = [];
+      for (var i = 0; i < arr.length && out.length < RECENT_MAX; i++) {
+        var it = arr[i];
+        if (!it || typeof it.path !== 'string' || !it.path) continue;
+        out.push({
+          path: it.path,
+          name: typeof it.name === 'string' && it.name ? it.name : baseName(it.path),
+          at: Number(it.at) || 0
+        });
+      }
+      return out;
+    } catch (err) { return []; }
+  }
+  function saveRecent(list) {
+    try { localStorage.setItem(STORE_RECENT, JSON.stringify(list.slice(0, RECENT_MAX))); } catch (err) {}
+  }
+  function addRecent(path, name) {
+    if (!path) return;
+    var key = normPath(path);
+    var list = loadRecent();
+    if (list.length && normPath(list[0].path) === key) {
+      // 同一文档的刷新 / 重载：不重复记、不动时间戳
+      if (name && list[0].name !== name) { list[0].name = name; saveRecent(list); }
+      return;
+    }
+    list = list.filter(function (it) { return normPath(it.path) !== key; });
+    list.unshift({ path: String(path), name: name || baseName(path), at: Date.now() });
+    saveRecent(list);
+    renderRecent();
+  }
+  function removeRecent(path) {
+    var key = normPath(path);
+    saveRecent(loadRecent().filter(function (it) { return normPath(it.path) !== key; }));
+    renderRecent();
+  }
+  function clearRecent() {
+    try { localStorage.removeItem(STORE_RECENT); } catch (err) {}
+    renderRecent();
+  }
+  function relTime(ts) {
+    if (!ts) return '';
+    var diff = Date.now() - ts;
+    if (diff < 0) diff = 0;
+    var min = Math.floor(diff / 60000);
+    if (min < 1) return '刚刚';
+    if (min < 60) return min + ' 分钟前';
+    var d = new Date(ts);
+    var now = new Date();
+    var hm = ('0' + d.getHours()).slice(-2) + ':' + ('0' + d.getMinutes()).slice(-2);
+    var dayStart = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+    if (ts >= dayStart) return '今天 ' + hm;
+    if (ts >= dayStart - 86400000) return '昨天 ' + hm;
+    var sameYear = d.getFullYear() === now.getFullYear();
+    return (sameYear ? '' : d.getFullYear() + '-') + ('0' + (d.getMonth() + 1)).slice(-2) + '-' + ('0' + d.getDate()).slice(-2);
+  }
+  function renderRecent() {
+    var box = $('recent');
+    var listEl = $('recent-list');
+    if (!box || !listEl) return;
+    var list = loadRecent();
+    box.hidden = list.length === 0;
+    var cnt = $('recent-count');
+    if (cnt) cnt.textContent = list.length ? '共 ' + list.length + ' 条' : '';
+    listEl.textContent = '';
+    for (var i = 0; i < list.length; i++) {
+      (function (it) {
+        var li = document.createElement('li');
+        li.className = 'recent-row';
+        var btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'recent-item';
+        btn.dataset.path = it.path;
+        btn.title = it.path;
+        var nm = document.createElement('span');
+        nm.className = 'recent-name';
+        nm.textContent = it.name;
+        var pt = document.createElement('span');
+        pt.className = 'recent-path';
+        pt.textContent = it.path;
+        var tm = document.createElement('span');
+        tm.className = 'recent-time';
+        tm.textContent = relTime(it.at);
+        btn.appendChild(nm);
+        btn.appendChild(pt);
+        btn.appendChild(tm);
+        var rm = document.createElement('button');
+        rm.type = 'button';
+        rm.className = 'recent-remove';
+        rm.title = '从最近打开中移除';
+        rm.setAttribute('aria-label', '移除 ' + it.name);
+        rm.textContent = '×';
+        rm.addEventListener('click', function (e) { e.stopPropagation(); removeRecent(it.path); });
+        li.appendChild(btn);
+        li.appendChild(rm);
+        listEl.appendChild(li);
+      })(list[i]);
+    }
+  }
+  function openRecent(path) {
+    if (!path) return;
+    ipc({ type: 'open-path', path: path });
+  }
+
   function toast(text, ms) {
     var t = $('toast');
     if (!t) return;
@@ -805,6 +932,16 @@
     on('btn-theme', 'click', function () { cycleTheme(); });
     on('btn-font-dec', 'click', function () { applyFont(state.fontSize - 1, true); });
     on('btn-font-inc', 'click', function () { applyFont(state.fontSize + 1, true); });
+    on('recent-clear', 'click', function () { clearRecent(); });
+    var recentList = $('recent-list');
+    if (recentList) {
+      recentList.addEventListener('click', function (e) {
+        var t = e.target;
+        if (!t || !t.closest) return;
+        var item = t.closest('.recent-item');
+        if (item) openRecent(item.dataset.path);
+      });
+    }
     on('to-top', 'click', function () {
       state.spyLockUntil = 0;
       animateScrollTo(0, REDUCE_MOTION ? 0 : 380, function () { scheduleScrollUI(); });
@@ -901,6 +1038,7 @@
     }
 
     // 告诉 Rust 页面已就绪：若有当前文档会回推 {type:"current"}
+    renderRecent();
     ipc({ type: 'ready' });
 
     // 若片刻后仍无文档，说明处于欢迎页：撤掉 booting 遮罩

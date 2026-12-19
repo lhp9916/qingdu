@@ -583,6 +583,26 @@ fn handle_ipc(
             notify(webview, json!({ "type": "render-done", "reqId": req_id }));
             false
         }
+        "open-path" => {
+            let raw = msg.get("path").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            if raw.is_empty() {
+                notify(webview, json!({ "type": "noop" }));
+                return false;
+            }
+            let p = PathBuf::from(&raw);
+            match load_path_into_state(&p, state) {
+                Ok(name) => {
+                    window.set_title(&format!("{} · {}", APP_TITLE, name));
+                    let abs = state.lock().ok().and_then(|s| s.current_path.clone());
+                    if let Some(abs) = abs {
+                        restart_watch(&abs, state, proxy.clone());
+                    }
+                    notify(webview, json!({ "type": "current" }));
+                }
+                Err(_) => notify(webview, json!({ "type": "open-failed", "path": raw })),
+            }
+            false
+        }
         "set-title" => {
             let name = msg.get("name").and_then(|v| v.as_str()).unwrap_or("").trim();
             if name.is_empty() {

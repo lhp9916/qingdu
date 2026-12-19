@@ -94,6 +94,14 @@
         </button>
       </div>
       <p class="welcome-drop">也可以把 <code>.md</code> 文件直接拖进窗口</p>
+      <div id="recent" class="recent" hidden>
+        <div class="recent-head">
+          <span class="recent-title">最近打开</span>
+          <span class="recent-count" id="recent-count"></span>
+          <button id="recent-clear" class="recent-clear" type="button">清空记录</button>
+        </div>
+        <ul id="recent-list" class="recent-list" aria-label="最近打开的文件"></ul>
+      </div>
       <div class="shortcut-grid" aria-label="快捷键提示">
         <div class="shortcut"><kbd>Ctrl</kbd><kbd>O</kbd><span>打开文档</span></div>
         <div class="shortcut"><kbd>Ctrl</kbd><kbd>B</kbd><span>折叠 / 展开大纲</span></div>
