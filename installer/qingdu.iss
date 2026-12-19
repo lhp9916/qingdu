@@ -1,6 +1,6 @@
 ; 清读 QingDu — Inno Setup 安装脚本
 #ifndef MyAppVersion
-  #define MyAppVersion "0.1.6"
+  #define MyAppVersion "0.1.7"
 #endif
 #define MyAppName "清读 QingDu"
 #define MyAppPublisher "QingDu"
@@ -30,6 +30,7 @@ ArchitecturesInstallIn64BitMode=x64compatible
 SetupIconFile=..\assets\qingdu.ico
 UninstallDisplayIcon={app}\{#MyAppExeName}
 SetupLogging=yes
+ChangesAssociations=yes
 
 [Languages]
 Name: "chs"; MessagesFile: "ChineseSimplified.isl"

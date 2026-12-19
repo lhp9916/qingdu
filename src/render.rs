@@ -421,6 +421,203 @@ pub fn normalize_path(path: &Path) -> PathBuf {
     out
 }
 
+/// 链接目标白名单：仅 http/https/mailto/页内锚点/相对路径；其余（javascript:、data:、
+/// vbscript:、file: 等）一律替换为 "#"。
+pub fn safe_href(dest: &str) -> String {
+    let d = dest.trim();
+    if d.is_empty() {
+        return String::new();
+    }
+    let lower = d.to_ascii_lowercase();
+    for scheme in ["http://", "https://", "mailto:"] {
+        if lower.starts_with(scheme) {
+            return d.to_string();
+        }
+    }
+    if d.starts_with('#') {
+        return d.to_string();
+    }
+    // 相对链接：首个 / ? # 之前的片段若含 ':' 则视为带 scheme（危险）
+    let head = d.split(['/', '?', '#']).next().unwrap_or("");
+    if head.contains(':') {
+        return "#".to_string();
+    }
+    d.to_string()
+}
+
+/// 原始 HTML 白名单：只保留排版相关且无脚本能力的标签/属性。
+const SAFE_TAGS: &[&str] = &[
+    "kbd", "sup", "sub", "br", "hr", "wbr", "b", "strong", "i", "em", "u", "s", "del", "ins",
+    "mark", "small", "code", "span", "div", "p", "details", "summary", "blockquote", "ul", "ol",
+    "li", "a",
+];
+const SAFE_ATTRS: &[&str] = &[
+    "class", "title", "id", "align", "colspan", "rowspan", "open", "start",
+];
+
+fn tag_name_of(s: &str) -> &str {
+    let b = s.as_bytes();
+    let mut i = 0;
+    while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'-') {
+        i += 1;
+    }
+    &s[..i]
+}
+
+/// 净化一段原始 HTML：未知标签按文本转义、注释丢弃、属性白名单（无 on*、无 style），
+/// &lt;a&gt; 仅保留安全 href。这样 Markdown 里混入的 &lt;img onerror&gt; / &lt;script&gt; 不会执行。
+pub fn sanitize_html(raw: &str, out: &mut String) {
+    let b = raw.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] != b'<' {
+            out.push_str(&raw[i..i + 1]);
+            i += 1;
+            continue;
+        }
+        if raw[i..].starts_with("<!--") {
+            match raw[i + 4..].find("-->") {
+                Some(end) => i = i + 4 + end + 3,
+                None => break,
+            }
+            continue;
+        }
+        // 找到标签结束 '>'（跳过引号里的 '>'）
+        let mut j = i + 1;
+        let mut quote: Option<u8> = None;
+        while j < b.len() {
+            let c = b[j];
+            match quote {
+                Some(q) if c == q => quote = None,
+                Some(_) => {}
+                None if c == b'"' || c == b'\'' => quote = Some(c),
+                None if c == b'>' => break,
+                _ => {}
+            }
+            j += 1;
+        }
+        if j >= b.len() {
+            escape_html(&raw[i..], out);
+            break;
+        }
+        let inner = &raw[i + 1..j];
+        let closing = inner.starts_with('/');
+        let body = if closing { &inner[1..] } else { inner };
+        let trimmed = body.trim_start();
+        let name = tag_name_of(trimmed).to_ascii_lowercase();
+        let rest = &trimmed[tag_name_of(trimmed).len()..];
+        if name.is_empty() || !SAFE_TAGS.contains(&name.as_str()) {
+            escape_html(&raw[i..=j], out);
+            i = j + 1;
+            continue;
+        }
+        if closing {
+            out.push_str("</");
+            out.push_str(&name);
+            out.push('>');
+            i = j + 1;
+            continue;
+        }
+        // 解析属性
+        let mut attr_out = String::new();
+        let mut self_close = false;
+        let rb = rest.as_bytes();
+        let mut k = 0;
+        let mut bad = false;
+        while k < rb.len() {
+            while k < rb.len() && (rb[k] as char).is_ascii_whitespace() {
+                k += 1;
+            }
+            if k >= rb.len() {
+                break;
+            }
+            if rb[k] == b'/' {
+                self_close = true;
+                k += 1;
+                continue;
+            }
+            let start = k;
+            while k < rb.len()
+                && !(rb[k] as char).is_ascii_whitespace()
+                && rb[k] != b'='
+                && rb[k] != b'/'
+            {
+                k += 1;
+            }
+            let aname = rest[start..k].to_ascii_lowercase();
+            if aname.is_empty()
+                || aname
+                    .chars()
+                    .any(|c| !(c.is_ascii_alphanumeric() || c == '-' || c == '_'))
+            {
+                bad = true;
+                break;
+            }
+            while k < rb.len() && (rb[k] as char).is_ascii_whitespace() {
+                k += 1;
+            }
+            let mut aval: Option<String> = None;
+            if k < rb.len() && rb[k] == b'=' {
+                k += 1;
+                while k < rb.len() && (rb[k] as char).is_ascii_whitespace() {
+                    k += 1;
+                }
+                if k < rb.len() && (rb[k] == b'"' || rb[k] == b'\'') {
+                    let q = rb[k];
+                    k += 1;
+                    let vs = k;
+                    while k < rb.len() && rb[k] != q {
+                        k += 1;
+                    }
+                    aval = Some(rest[vs..k].to_string());
+                    if k < rb.len() {
+                        k += 1;
+                    }
+                } else {
+                    let vs = k;
+                    while k < rb.len()
+                        && !(rb[k] as char).is_ascii_whitespace()
+                        && rb[k] != b'/'
+                    {
+                        k += 1;
+                    }
+                    aval = Some(rest[vs..k].to_string());
+                }
+            }
+            let allowed = (name == "a" && aname == "href") || SAFE_ATTRS.contains(&aname.as_str());
+            if allowed {
+                if aname == "href" {
+                    let href = safe_href(&aval.unwrap_or_default());
+                    attr_out.push_str(" href=\"");
+                    escape_html(&href, &mut attr_out);
+                    attr_out.push('"');
+                } else if aname == "open" {
+                    attr_out.push_str(" open");
+                } else {
+                    attr_out.push(' ');
+                    attr_out.push_str(&aname);
+                    attr_out.push_str("=\"");
+                    escape_html(&aval.unwrap_or_default(), &mut attr_out);
+                    attr_out.push('"');
+                }
+            }
+        }
+        if bad {
+            escape_html(&raw[i..=j], out);
+            i = j + 1;
+            continue;
+        }
+        out.push('<');
+        out.push_str(&name);
+        out.push_str(&attr_out);
+        if self_close {
+            out.push_str(" /");
+        }
+        out.push('>');
+        i = j + 1;
+    }
+}
+
 /// Turn an image destination into the URL the webview should load.
 /// Relative paths are resolved against the markdown file's directory and
 /// rewritten to `/local?path=<urlencoded absolute path>`.
@@ -935,8 +1132,9 @@ pub fn render_markdown(text: &str, base_dir: Option<&Path>) -> RenderOutput {
                 Tag::Superscript => w.out.push_str("<sup>"),
                 Tag::Subscript => w.out.push_str("<sub>"),
                 Tag::Link { dest_url, title, .. } => {
+                    let href = safe_href(&dest_url);
                     w.out.push_str("<a href=\"");
-                    w.out.push_str(&escaped(&dest_url));
+                    w.out.push_str(&escaped(&href));
                     if !title.is_empty() {
                         w.out.push_str("\" title=\"");
                         w.out.push_str(&escaped(&title));
@@ -1025,7 +1223,7 @@ pub fn render_markdown(text: &str, base_dir: Option<&Path>) -> RenderOutput {
                 escape_html(&t, &mut w.out);
                 w.out.push_str("</div>");
             }
-            Ev::Html(t) | Ev::InlineHtml(t) => w.out.push_str(&t),
+            Ev::Html(t) | Ev::InlineHtml(t) => sanitize_html(&t, &mut w.out),
             Ev::FootnoteReference(name) => {
                 let n = w.footnote_number(&name);
                 w.out.push_str("<sup class=\"footnote-reference\"><a href=\"#");

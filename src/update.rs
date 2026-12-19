@@ -151,11 +151,24 @@ fn url_with_prefix(prefix: &str, url: &str) -> String {
     }
 }
 
+/// 镜像前缀合法性：必须是 https:// 开头、长度有限、无空白/引号/控制字符，
+/// 可含 {url} 占位符或直接作前缀。空串（直连）合法。
+pub fn valid_prefix(p: &str) -> bool {
+    if p.is_empty() {
+        return true;
+    }
+    if p.len() > 200 || !p.starts_with("https://") {
+        return false;
+    }
+    !p.chars().any(|c| c.is_whitespace() || c.is_control() || matches!(c, '"' | '\'' | '<' | '>' | '\\' | '^' | '|' | '&' | '@'))
+}
+
 /// 候选镜像前缀顺序：环境变量 > 上次成功的镜像 > 直连 GitHub > 内置 GH Proxy 列表。
+/// 来自页面/localStorage 的 hint 与 env 都要过 valid_prefix（防被引导到任意地址）。
 fn candidate_prefixes(hint: Option<&str>) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     let mut push = |p: String| {
-        if !out.iter().any(|x| x == &p) {
+        if valid_prefix(&p) && !out.iter().any(|x| x == &p) {
             out.push(p);
         }
     };
@@ -190,7 +203,7 @@ fn build_agent(timeout_secs: u64) -> ureq::Agent {
 
 /// 取一个小文件（清单），依次尝试各镜像，返回 (内容, 成功的前缀)。
 fn fetch_small(prefixes: &[String], url: &str, max_bytes: u64) -> Result<(Vec<u8>, String), String> {
-    let mut last_err = String::from("网络不可用");
+    let mut errs: Vec<String> = Vec::new();
     for prefix in prefixes {
         let full = url_with_prefix(prefix, url);
         let agent = build_agent(15);
@@ -199,14 +212,42 @@ fn fetch_small(prefixes: &[String], url: &str, max_bytes: u64) -> Result<(Vec<u8
                 let mut buf = Vec::new();
                 match resp.into_reader().take(max_bytes + 1).read_to_end(&mut buf) {
                     Ok(_) if (buf.len() as u64) <= max_bytes => return Ok((buf, prefix.clone())),
-                    Ok(_) => last_err = "更新清单过大".to_string(),
-                    Err(_) => last_err = "读取更新清单失败".to_string(),
+                    Ok(_) => errs.push("更新清单过大".to_string()),
+                    Err(_) => errs.push("读取更新清单失败".to_string()),
                 }
             }
-            Err(e) => last_err = format!("{e}"),
+            Err(e) => {
+                let m = format!("{e}");
+                if !errs.contains(&m) {
+                    errs.push(m);
+                }
+            }
         }
     }
-    Err(last_err)
+    if errs.is_empty() {
+        return Err("网络不可用".to_string());
+    }
+    if errs.len() == 1 {
+        Err(errs.remove(0))
+    } else {
+        let first = errs[0].clone();
+        Err(format!("{}（另外 {} 个源也失败）", first, errs.len() - 1))
+    }
+}
+
+/// 流式计算文件 SHA-256（小写 hex）。文件不存在或读取失败返回 None。
+pub fn sha256_file(path: &std::path::Path) -> Option<String> {
+    let mut f = fs::File::open(path).ok()?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        match f.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => hasher.update(&buf[..n]),
+            Err(_) => return None,
+        }
+    }
+    Some(hex_encode(&hasher.finalize()))
 }
 
 /// 流式下载安装包到 dest，校验大小与 SHA-256。
@@ -371,15 +412,24 @@ fn run_check(
         return;
     }
     let dest = dir.join(safe_file_name(&setup.name));
+    let want_sha = setup.sha256.trim().to_ascii_lowercase();
+    // 清掉旧版本安装包 / 残留 .part / 上次的 apply-update.ps1，避免 %TEMP% 越积越多
+    if let Ok(rd) = fs::read_dir(&dir) {
+        for ent in rd.flatten() {
+            let name = ent.file_name();
+            let name = name.to_string_lossy();
+            let keep = name == dest.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            if !keep && (name.starts_with("QingDu-Setup-") || name.ends_with(".part") || name == "apply-update.ps1") {
+                let _ = fs::remove_file(ent.path());
+            }
+        }
+    }
     if let Ok(md) = fs::metadata(&dest) {
-        if md.len() == setup.size && !setup.sha256.trim().is_empty() {
-            // 可能是上次已下载好的同版本安装包，校验通过则直接复用
-            if let Ok(data) = fs::read(&dest) {
-                let sha = hex_encode(&Sha256::digest(&data));
-                if sha == setup.sha256.trim().to_ascii_lowercase() {
-                    emit(json!({ "type": "update-ready", "manual": manual, "version": manifest.version, "path": dest.to_string_lossy(), "mirror": manifest_mirror }));
-                    return;
-                }
+        if md.is_file() && md.len() == setup.size && !want_sha.is_empty() {
+            // 可能是上次已下载好的同版本安装包，流式校验通过则直接复用
+            if sha256_file(&dest).as_deref() == Some(want_sha.as_str()) {
+                emit(json!({ "type": "update-ready", "manual": manual, "version": manifest.version, "path": dest.to_string_lossy(), "sha256": want_sha, "mirror": manifest_mirror }));
+                return;
             }
         }
         let _ = fs::remove_file(&dest);
@@ -391,6 +441,7 @@ fn run_check(
             "manual": manual,
             "version": manifest.version,
             "path": dest.to_string_lossy(),
+            "sha256": want_sha,
             "mirror": prefix,
         })),
         Err(e) => emit(json!({ "type": "update-error", "manual": manual, "message": format!("下载更新失败：{e}") })),
@@ -434,8 +485,9 @@ $deadline=(Get-Date).AddSeconds(25)
 while ((Get-Process -Id {pid} -ErrorAction SilentlyContinue) -and ((Get-Date) -lt $deadline)) {{ Start-Sleep -Milliseconds 150 }}
 Start-Sleep -Milliseconds 250
 $a = @('/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/CURRENTUSER','/CLOSEAPPLICATIONS','/DIR="{dir_s}"')
-Start-Process -FilePath '{setup_s}' -ArgumentList $a -Wait
+$p = Start-Process -FilePath '{setup_s}' -ArgumentList $a -Wait -PassThru
 Start-Process -FilePath '{exe_s}'
+Remove-Item -LiteralPath $PSCommandPath -Force -ErrorAction SilentlyContinue
 "#
     );
     let dir = std::env::temp_dir().join("qingdu-update");
@@ -469,18 +521,87 @@ Start-Process -FilePath '{exe_s}'
     cmd.spawn().is_ok()
 }
 
-/// 用系统默认浏览器打开链接（仅允许本项目的 GitHub 页面）。
-pub fn open_in_browser(url: &str) -> bool {
-    let ok = url.starts_with("https://github.com/lhp9916/qingdu");
-    if !ok {
+/// 本项目 GitHub 页面 URL 白名单（严格校验主机与路径，防 userinfo 绕过与参数注入）。
+pub fn valid_project_url(url: &str) -> bool {
+    const PREFIX: &str = "https://github.com/lhp9916/qingdu";
+    if url.len() > 512 || !url.starts_with(PREFIX) {
         return false;
     }
-    let mut cmd = std::process::Command::new("cmd");
-    cmd.args(["/C", "start", "", url]);
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x0800_0000);
+    // 前缀之后只能是结尾或路径/锚点；不能再接 "&calc"、".evil.com"、 "?" 等
+    match url[PREFIX.len()..].chars().next() {
+        None => {}
+        Some('/') | Some('#') => {}
+        _ => return false,
     }
-    cmd.spawn().is_ok()
+    if url.contains("..") {
+        return false;
+    }
+    !url.chars().any(|c| {
+        c.is_whitespace()
+            || c.is_control()
+            || matches!(c, '"' | '\'' | '<' | '>' | '\\' | '^' | '|' | '&' | '@' | '%')
+    })
+}
+
+/// 一般外链（来自文档里的 http/https 链接）：只允许 http:// 或 https://。
+pub fn valid_external_url(url: &str) -> bool {
+    if url.is_empty() || url.len() > 2048 {
+        return false;
+    }
+    let lower = url.to_ascii_lowercase();
+    if !lower.starts_with("http://") && !lower.starts_with("https://") {
+        return false;
+    }
+    !url
+        .chars()
+        .any(|c| c.is_whitespace() || c.is_control() || c == '"' || c == '<' || c == '>')
+}
+
+/// 直接用 ShellExecuteW 让系统打开链接——不经过 cmd.exe，URL 里的 & | ^ 等不会被解释。
+#[cfg(windows)]
+fn shell_open(url: &str) -> bool {
+    #[link(name = "shell32")]
+    extern "system" {
+        fn ShellExecuteW(
+            hwnd: isize,
+            lp_operation: *const u16,
+            lp_file: *const u16,
+            lp_parameters: *const u16,
+            lp_directory: *const u16,
+            n_show_cmd: i32,
+        ) -> isize;
+    }
+    let wide: Vec<u16> = url.encode_utf16().chain(std::iter::once(0)).collect();
+    let op: Vec<u16> = "open".encode_utf16().chain(std::iter::once(0)).collect();
+    unsafe {
+        ShellExecuteW(
+            0,
+            op.as_ptr(),
+            wide.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            1, // SW_SHOWNORMAL
+        ) > 32
+    }
+}
+
+#[cfg(not(windows))]
+fn shell_open(_url: &str) -> bool {
+    false
+}
+
+/// IPC open-url：只允许本项目 GitHub 页面。
+pub fn open_in_browser(url: &str) -> bool {
+    if !valid_project_url(url) {
+        return false;
+    }
+    shell_open(url)
+}
+
+/// 文档外链 / 新窗口请求：只允许 http(s)，用系统浏览器打开。
+pub fn open_external(url: &str) -> bool {
+    if !valid_external_url(url) {
+        return false;
+    }
+    shell_open(url)
 }

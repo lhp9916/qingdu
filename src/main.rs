@@ -65,6 +65,7 @@ mod msvc_crt {
 }
 
 use std::collections::HashMap;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
@@ -84,6 +85,17 @@ const WINDOW_H: f64 = 780.0;
 const MIN_W: f64 = 720.0;
 const MIN_H: f64 = 480.0;
 const DEBOUNCE_MS: u64 = 250;
+/// 单个文档读取/渲染文本上限（防超大文件把内存打爆）。
+const MAX_DOC_BYTES: u64 = 64 * 1024 * 1024;
+/// 允许通过 open-path / 最近打开 直接打开的扩展名。
+const DOC_EXTENSIONS: &[&str] = &["md", "markdown", "mdown", "mkd", "mkdn", "mdwn", "txt"];
+
+fn is_doc_path(path: &Path) -> bool {
+    path.extension()
+        .map(|e| e.to_string_lossy().to_ascii_lowercase())
+        .map(|e| DOC_EXTENSIONS.contains(&e.as_str()))
+        .unwrap_or(false)
+}
 
 /// Shared state between the main thread, IPC handling and the protocol handler.
 pub struct AppState {
@@ -97,8 +109,8 @@ pub struct AppState {
     pub watcher: Option<RecommendedWatcher>,
     /// Raw bytes of the last successfully rendered version of `current_path`.
     pub last_bytes: Vec<u8>,
-    /// Path of a downloaded, verified Setup installer ready to be launched.
-    pub ready_update: Option<std::path::PathBuf>,
+    /// Downloaded, verified Setup installer: (path, expected sha256).
+    pub ready_update: Option<(std::path::PathBuf, String)>,
 }
 
 impl AppState {
@@ -134,6 +146,28 @@ fn main() {
     // Hidden helper: `qingdu --memprobe` reports process memory after each startup stage.
     if args.first().map(|a| a == "--memprobe").unwrap_or(false) {
         run_memprobe();
+        return;
+    }
+    // Hidden self-test: `qingdu --security-check` prints validator/sanitizer results (no GUI, no shell).
+    if args.first().map(|a| a == "--security-check").unwrap_or(false) {
+        for u in [
+            "https://github.com/lhp9916/qingdu&calc",
+            "https://github.com/lhp9916/qingdu@evil.com",
+            "https://github.com/lhp9916/qingdu/releases/tag/v0.1.7",
+            "https://github.com/lhp9916/qingdu/../x",
+            "https://github.com/lhp9916/qingdu?x=1",
+        ] {
+            println!("project_url\t{}\t{}", update::valid_project_url(u), u);
+        }
+        for u in ["https://example.com/a?b=1&c=2", "http://a.b", "javascript:alert(1)", "file:///c:/x", "cmd:calc", "https://a b/"] {
+            println!("external_url\t{}\t{}", update::valid_external_url(u), u);
+        }
+        for h in ["javascript:alert(1)", "data:text/html,x", "vbscript:x", "#h-1", "https://example.com/x", "/rel/path.md", "mailto:a@b.c"] {
+            println!("safe_href\t{}\t{}", render::safe_href(h), h);
+        }
+        let mut out = String::new();
+        render::sanitize_html("<img src=x onerror=alert(1)><kbd class=\"k\" onclick=\"x\">Ctrl</kbd><script>evil()</script><a href=\"javascript:evil()\" title=\"t\">x</a><div style=\"color:red\">d</div>", &mut out);
+        println!("sanitize\t{}", out);
         return;
     }
     // Hidden self-test: `qingdu --update-probe [manifest-url]` runs the updater flow synchronously.
@@ -196,6 +230,19 @@ fn main() {
         .with_custom_protocol("qingdu".to_string(), move |_id, req| {
             protocol::handle(&req, &proto_state)
         })
+        // 只允许应用自身页面在窗口内导航；外链一律交系统浏览器打开（同时阻止外部页面拿到 IPC）
+        .with_navigation_handler(|url: String| {
+            if url.starts_with("http://qingdu.localhost") {
+                true
+            } else {
+                update::open_external(&url);
+                false
+            }
+        })
+        .with_new_window_req_handler(|url: String, _features: wry::NewWindowFeatures| {
+            update::open_external(&url);
+            wry::NewWindowResponse::Deny
+        })
         .with_ipc_handler(move |req: wry::http::Request<String>| {
             let _ = ipc_proxy.send_event(UserEvent::Ipc(req.body().clone()));
         })
@@ -229,9 +276,12 @@ fn main() {
             }
             Event::UserEvent(UserEvent::Update(payload)) => {
                 if payload.get("type").and_then(|v| v.as_str()) == Some("update-ready") {
-                    if let Some(p) = payload.get("path").and_then(|v| v.as_str()) {
+                    if let (Some(p), Some(sha)) = (
+                        payload.get("path").and_then(|v| v.as_str()),
+                        payload.get("sha256").and_then(|v| v.as_str()),
+                    ) {
                         if let Ok(mut st) = state.lock() {
-                            st.ready_update = Some(PathBuf::from(p));
+                            st.ready_update = Some((PathBuf::from(p), sha.trim().to_ascii_lowercase()));
                         }
                     }
                 }
@@ -367,7 +417,22 @@ fn load_path_into_state(path: &Path, state: &Arc<Mutex<AppState>>) -> Result<Str
             .map_err(|e| e.to_string())?
             .join(path)
     };
-    let bytes = std::fs::read(&abs).map_err(|e| e.to_string())?;
+    let meta = std::fs::metadata(&abs).map_err(|e| e.to_string())?;
+    if !meta.is_file() {
+        return Err("not a regular file".to_string());
+    }
+    if meta.len() > MAX_DOC_BYTES {
+        return Err(format!("文件过大（上限 {}MB）", MAX_DOC_BYTES / 1024 / 1024));
+    }
+    let mut bytes = Vec::with_capacity(meta.len().min(1024 * 1024) as usize);
+    std::fs::File::open(&abs)
+        .map_err(|e| e.to_string())?
+        .take(MAX_DOC_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| e.to_string())?;
+    if bytes.len() as u64 > MAX_DOC_BYTES {
+        return Err(format!("文件过大（上限 {}MB）", MAX_DOC_BYTES / 1024 / 1024));
+    }
     // A 0-byte read while a document from the same path is already shown usually
     // means an editor is mid-save (truncate-then-write). Keep the previous content
     // instead of flashing an empty page.
@@ -486,7 +551,9 @@ fn restart_watch(file: &Path, state: &Arc<Mutex<AppState>>, proxy: EventLoopProx
 }
 
 fn notify(webview: &WebView, payload: Value) {
-    let js = format!("window.__qingdu && window.__qingdu({});", payload);
+    let js = format!("window.__qingdu && window.__qingdu({});", payload)
+        .replace('\u{2028}', "\\u2028")
+        .replace('\u{2029}', "\\u2029");
     let _ = webview.evaluate_script(&js);
 }
 
@@ -528,7 +595,7 @@ fn handle_ipc(
                 .get("mirror")
                 .and_then(|v| v.as_str())
                 .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty());
+                .filter(|s| !s.is_empty() && update::valid_prefix(s));
             let skipped = msg
                 .get("skipped")
                 .and_then(|v| v.as_str())
@@ -548,7 +615,18 @@ fn handle_ipc(
         "install-update" => {
             let ready = state.lock().ok().and_then(|s| s.ready_update.clone());
             match ready {
-                Some(path) if path.exists() => {
+                Some((path, sha)) if path.exists() => {
+                    // 下载校验通过到用户点「重启更新」之间可能隔了很久：启动前重新流式复核 SHA-256
+                    let ok = !sha.is_empty()
+                        && update::sha256_file(&path).as_deref() == Some(sha.as_str());
+                    if !ok {
+                        let _ = std::fs::remove_file(&path);
+                        if let Ok(mut st) = state.lock() {
+                            st.ready_update = None;
+                        }
+                        notify(webview, json!({ "type": "update-error", "manual": true, "message": "更新包校验失败，请重新检查更新" }));
+                        return false;
+                    }
                     if update::launch_installer(&path) {
                         true
                     } else {
@@ -567,6 +645,11 @@ fn handle_ipc(
             if update::open_in_browser(url) {
                 notify(webview, json!({ "type": "noop" }));
             }
+            false
+        }
+        "open-external" => {
+            let url = msg.get("url").and_then(|v| v.as_str()).unwrap_or("");
+            update::open_external(url);
             false
         }
         "open" => {
@@ -630,6 +713,10 @@ fn handle_ipc(
                 other => other.to_string(),
             };
             let text = msg.get("text").and_then(|v| v.as_str()).unwrap_or("");
+            if text.len() as u64 > MAX_DOC_BYTES {
+                notify(webview, json!({ "type": "render-failed", "reqId": req_id }));
+                return false;
+            }
             let base_dir = msg
                 .get("baseDir")
                 .and_then(|v| v.as_str())
@@ -668,6 +755,10 @@ fn handle_ipc(
                 return false;
             }
             let p = PathBuf::from(&raw);
+            if !is_doc_path(&p) {
+                notify(webview, json!({ "type": "open-failed", "path": raw }));
+                return false;
+            }
             match load_path_into_state(&p, state) {
                 Ok(name) => {
                     window.set_title(&format!("{} · {}", APP_TITLE, name));

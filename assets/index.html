@@ -8,31 +8,7 @@
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='15' fill='%232f6fe4'/%3E%3Cpath d='M32 22.5c-4-2.9-9-4-15-4v25.5c6 0 11 1.1 15 4 4-2.9 9-4 15-4V18.5c-6 0-11 1.1-15 4z' fill='%23fff'/%3E%3Cpath d='M32 22.5V48' stroke='%232f6fe4' stroke-width='2.2' stroke-linecap='round'/%3E%3C/svg%3E">
 <link rel="stylesheet" href="/assets/app.css">
 <style id="syntax-css"></style>
-<script>
-(function () {
-  // 首帧前恢复主题与字号，避免闪烁
-  try {
-    var t = localStorage.getItem('qingdu.theme') || 'light';
-    if (t !== 'light' && t !== 'dark' && t !== 'auto') t = 'light';
-    var dark = window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches;
-    var eff = t === 'auto' ? (dark ? 'dark' : 'light') : t;
-    document.documentElement.setAttribute('data-theme', eff);
-    document.documentElement.style.colorScheme = eff;
-    var f = parseInt(localStorage.getItem('qingdu.fontSize') || '', 10);
-    if (f >= 12 && f <= 26) document.documentElement.style.setProperty('--reading-size', f + 'px');
-  } catch (e) {}
-  // Rust 端通过 window.__qingdu(msg) 回调；app.js 尚未就绪时先排队
-  var queue = [];
-  window.__qingdu = function (msg) {
-    if (typeof window.__qingduHandle === 'function') {
-      try { window.__qingduHandle(msg); } catch (e) { if (window.console) console.error(e); }
-    } else {
-      queue.push(msg);
-    }
-  };
-  window.__qingduDrain = function () { return queue.splice(0, queue.length); };
-})();
-</script>
+<script src="/assets/boot.js"></script>
 </head>
 <body class="booting">
 

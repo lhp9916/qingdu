@@ -13,6 +13,14 @@ use crate::AppState;
 pub const INDEX_HTML: &str = include_str!("../assets/index.html");
 pub const APP_CSS: &str = include_str!("../assets/app.css");
 pub const APP_JS: &str = include_str!("../assets/app.js");
+pub const BOOT_JS: &str = include_str!("../assets/boot.js");
+
+/// 页面 CSP：脚本只允许同源文件（禁内联 handler / javascript:），外链图片允许，
+/// 网络请求与 fetch 仅限同源——即使文档里混入了恶意 HTML 也无法外传数据。
+pub const CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: http: https:; font-src 'self' data:; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-src 'none'; object-src 'none'";
+
+/// 图片（/local）单文件上限，防大文件内存占用。
+const MAX_LOCAL_IMAGE_BYTES: u64 = 32 * 1024 * 1024;
 
 type Resp = Response<Cow<'static, [u8]>>;
 
@@ -23,6 +31,17 @@ fn resp(status: u16, content_type: &str, body: impl Into<Cow<'static, [u8]>>) ->
         .header("Cache-Control", "no-store")
         .header("X-Content-Type-Options", "nosniff")
         .body(body.into())
+        .unwrap_or_else(|_| Response::new(Cow::Borrowed(&b""[..])))
+}
+
+fn resp_html(status: u16, body: &'static str) -> Resp {
+    Response::builder()
+        .status(status)
+        .header("Content-Type", "text/html; charset=utf-8")
+        .header("Cache-Control", "no-store")
+        .header("X-Content-Type-Options", "nosniff")
+        .header("Content-Security-Policy", CSP)
+        .body(Cow::Borrowed(body.as_bytes()))
         .unwrap_or_else(|_| Response::new(Cow::Borrowed(&b""[..])))
 }
 
@@ -64,7 +83,7 @@ fn content_type_for_image(ext: &str) -> Option<&'static str> {
     }
 }
 
-fn serve_local(query: &str) -> Resp {
+fn serve_local(query: &str, state: &Arc<std::sync::Mutex<AppState>>) -> Resp {
     let Some(raw) = query_get(query, "path") else {
         return not_found();
     };
@@ -84,28 +103,51 @@ fn serve_local(query: &str) -> Resp {
         Some(ct) => ct,
         None => return not_found(),
     };
-    let meta = match std::fs::metadata(&p) {
+    // 只允许读取当前文档所在目录（含子目录）内的图片，防止任意路径读取；
+    // canonicalize 之后再比对，符号链接也跳不出去。
+    let doc_dir = {
+        let st = match state.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        st.current_path
+            .as_ref()
+            .and_then(|f| f.parent().map(|d| d.to_path_buf()))
+    };
+    let Some(doc_dir) = doc_dir else {
+        return not_found();
+    };
+    let (Ok(dir_canon), Ok(file_canon)) = (
+        std::fs::canonicalize(&doc_dir),
+        std::fs::canonicalize(&p),
+    ) else {
+        return not_found();
+    };
+    if !file_canon.starts_with(&dir_canon) {
+        return not_found();
+    }
+    let meta = match std::fs::metadata(&file_canon) {
         Ok(m) => m,
         Err(_) => return not_found(),
     };
-    if !meta.is_file() {
+    if !meta.is_file() || meta.len() > MAX_LOCAL_IMAGE_BYTES {
         return not_found();
     }
-    match std::fs::read(&p) {
-        Ok(bytes) => resp(200, ct, bytes),
-        Err(_) => not_found(),
+    let mut data = Vec::new();
+    let ok = match std::fs::File::open(&file_canon) {
+        Ok(f) => {
+            use std::io::Read;
+            match f.take(MAX_LOCAL_IMAGE_BYTES + 1).read_to_end(&mut data) {
+                Ok(_) => (data.len() as u64) <= MAX_LOCAL_IMAGE_BYTES,
+                Err(_) => false,
+            }
+        }
+        Err(_) => false,
+    };
+    if !ok {
+        return not_found();
     }
-}
-
-fn welcome_html() -> &'static str {
-    r#"<div style="font-family:system-ui,-apple-system,'Segoe UI','Microsoft YaHei',sans-serif;max-width:560px;margin:0 auto;text-align:center;padding:48px 24px;color:#333;">
-<div style="width:64px;height:64px;line-height:64px;margin:0 auto 18px;border-radius:16px;background:#2f6f5e;color:#fff;font-size:32px;font-weight:700;">清</div>
-<h1 style="margin:0 0 6px;font-size:30px;font-weight:700;letter-spacing:1px;">清读 <span style="font-weight:400;color:#888;font-size:18px;">QingDu</span></h1>
-<p style="margin:0 0 28px;color:#777;font-size:15px;">轻量、专注的本地 Markdown 阅读器</p>
-<button type="button" onclick="window.ipc &amp;&amp; window.ipc.postMessage(JSON.stringify({type:'open'}))" style="cursor:pointer;border:none;border-radius:10px;background:#2f6f5e;color:#fff;font-size:15px;padding:11px 26px;">打开 Markdown 文件</button>
-<p style="margin:22px 0 0;color:#777;font-size:13px;">或者把 <code>.md</code> 文件直接拖进窗口</p>
-<div style="margin-top:26px;color:#999;font-size:13px;line-height:2;">Ctrl+O 打开文件 · Ctrl+R 重新加载 · Ctrl+B 折叠大纲 · Ctrl+= / Ctrl+- 调整字号 · Ctrl+0 重置字号</div>
-</div>"#
+    resp(200, ct, data)
 }
 
 /// Handle one request from the webview. Never panics on bad input.
@@ -115,9 +157,10 @@ pub fn handle(req: &Request<Vec<u8>>, state: &Arc<std::sync::Mutex<AppState>>) -
     let query = uri.query().unwrap_or("");
 
     match path {
-        "/" | "/index.html" => resp_static(200, "text/html; charset=utf-8", INDEX_HTML),
+        "/" | "/index.html" => resp_html(200, INDEX_HTML),
         "/assets/app.css" => resp_static(200, "text/css; charset=utf-8", APP_CSS),
         "/assets/app.js" => resp_static(200, "application/javascript; charset=utf-8", APP_JS),
+        "/assets/boot.js" => resp_static(200, "application/javascript; charset=utf-8", BOOT_JS),
         "/api/current" => {
             let body = {
                 let st = match state.lock() {
@@ -136,8 +179,7 @@ pub fn handle(req: &Request<Vec<u8>>, state: &Arc<std::sync::Mutex<AppState>>) -
             let css = render::syntax_css(&mode);
             resp_static(200, "text/css; charset=utf-8", css)
         }
-        "/local" => serve_local(query),
-        "/welcome" => resp_static(200, "text/html; charset=utf-8", welcome_html()),
+        "/local" => serve_local(query, state),
         "/favicon.ico" => resp_static(204, "image/x-icon", ""),
         p if p.starts_with("/api/result/") => {
             let id = percent_decode_str(&p["/api/result/".len()..])

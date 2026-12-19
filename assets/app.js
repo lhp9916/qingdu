@@ -103,6 +103,10 @@
     var type = msg.type;
     if (type === 'current') return loadCurrent();
     if (type === 'render-done') return loadResult(msg.reqId);
+    if (type === 'render-failed') {
+      toast('文件超过 64MB，无法打开');
+      return;
+    }
     if (type === 'open-failed') {
       // 最近打开里的文件被移动/删除了：从记录中移除并提示
       removeRecent(msg.path);
@@ -744,6 +748,13 @@
           e.preventDefault();
           scrollToHeading(id);
         }
+      } else if (/^https?:\/\//i.test(href)) {
+        // 外链不在窗口内导航（会丢掉阅读界面），交系统浏览器打开
+        e.preventDefault();
+        ipc({ type: 'open-external', url: href });
+      } else {
+        // 其它 scheme（javascript:、data: 等）一律不进页面
+        e.preventDefault();
       }
     }
   }

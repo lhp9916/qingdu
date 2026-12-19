@@ -139,3 +139,23 @@
 - 回归：`tests/qa_live.py` 54/55 —— 唯一失败 K-01（复制按钮->剪贴板比对）经排查为本机 Windows 剪贴板被占用（测试时连 PowerShell 自带 `Set-Clipboard` 都报「所请求的剪贴板操作失败」、`Get-Clipboard` 报错），并非程序回归；v0.1.4/v0.1.5 同脚本同一断言均为 PASS。
 - 性能：v0.1.6 exe 3,699,640 字节（3.53MB，含 rustls TLS + Ed25519 + SHA-256）；`--bench` demo.md 2.8ms、big.md 50.3ms；自动更新在窗口显示 3 秒后才启动后台线程，启动路径无新增同步 IO。
 - CI：release 工作流新增 `update.json` 签名步骤（`pip install pynacl` + `scripts/make_update_manifest.py`），作为 Release 资产上传。
+
+
+---
+
+## 13. v0.1.7 代码审查问题修复（2026-12-19）
+
+针对代码审查员对 v0.1.6 的 P0/P1/P2 清单：
+- **P0-1**：`update::open_in_browser` 不再走 `cmd /C start`，改用 `ShellExecuteW`（shell32 FFI）直接用系统打开链接；项目 URL 严格校验（仅 `https://github.com/lhp9916/qingdu` 后接 `/`、`#` 或结尾，拒绝 `& @ % ' " \ ^ |`、空白、`..`）；新增 `valid_external_url` 仅允许 http/https。WebView 新增 `with_navigation_handler`（只放行 `http://qingdu.localhost`，其它 URL 交系统浏览器并拒绝）与 `with_new_window_req_handler`（外部打开后 Deny）；前端点击 http(s) 外链改为 `preventDefault` + IPC `open-external`。实测点击外链后 webview 仍停在 `http://qingdu.localhost/`。
+- **P0-2**：`render.rs` 新增 `sanitize_html` 白名单净化（kbd/sup/sub/br/hr/details/summary/span/div/p/ul/ol/li/a 等 25 个标签；属性仅 class/title/id/align/colspan/rowspan/open/start 与 a 的 href；无 on*、无 style；未知标签整段转义、注释丢弃）与 `safe_href`（仅 http/https/mailto/#/相对路径，javascript:/data:/vbscript: 一律 `#`）；页面响应加 CSP：`default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: http: https:; connect-src 'self'; object-src 'none'; frame-src 'none'; base-uri 'none'; form-action 'none'`，内联启动脚本外置为 `assets/boot.js`（并修正字号上限 26→24）；删除遗留的 `/welcome` 内联脚本页面。实测：`<img onerror>`、`<script>`、`<kbd onclick>` 均不再生效（CSP + 净化双保险），`javascript:` 链接（Markdown 与 raw HTML）变 `#`，`<kbd>` 正常保留且无属性。
+- **P1-1**：`/local` 以当前文档目录为根：canonicalize 后必须位于文档目录（含子目录）内，单文件上限 32MB，流式读取且复核大小；文档目录外图片 404。
+- **P1-2**：`open-path`（最近打开）只允许 md/markdown/mdown/mkd/mkdn/mdwn/txt；`load_path_into_state` 要求普通文件、上限 64MB、`take(cap+1)` 流式读取；`render` IPC 文本超过 64MB 直接 `render-failed`（前端 toast「文件超过 64MB，无法打开」）。
+- **P1-3**：`update-ready` 事件带 `sha256` 并由主进程保存 `(path, sha256)`；`install-update` 启动安装器前用 `sha256_file` 流式复核，不一致则删除更新包并报「更新包校验失败」。
+- **P1-4**：镜像前缀（环境变量 / localStorage hint）必须通过 `valid_prefix`：`https://` 开头、≤200 字符、无空白/控制字符/引号/反斜杠/管道符。
+- **P2**：`notify()` 对 U+2028/U+2029 转义；`fetch_small` 汇总多源失败（首个错误 + 其余 N 个源也失败）；复用已下载包改为流式 SHA；下载前清理 `%TEMP%\qingdu-update` 里旧版本 Setup / `.part` / 旧 `apply-update.ps1`；`apply-update.ps1` 结束自删；`.iss` 加 `ChangesAssociations=yes`。
+
+**验证（v0.1.7 构建 3,717,632 字节）**：
+- `qingdu --security-check`：项目 URL/外链校验、`safe_href`、`sanitize_html` 输出全部符合预期（`&calc`、`@evil`、`javascript:` 均拒绝/替换）。
+- `tests/sec_check.py`（CDP 真实窗口，`qd-sec` 夹具）：**11/11 PASS** —— CSP 头存在且阻断 innerHTML 内联 handler；恶意 Markdown 渲染后无 script / 无 on* 属性 / 无 style 属性 / 链接 href 为 `[#, https://example.com/x, #]` / `window.__xss=0`；点击外链不离开应用；`/local` 同目录与子目录 200、目录外 404、33MB png 404；`open-path` 拒绝 .html/.exe/65MB 且当前文档不变，合法 .md 正常；`render` 66MB 文本被拒并 toast。
+- 回归 `tests/qa_live.py` **54/55**：唯一失败仍是 K-01（本机剪贴板被占用，PowerShell 自己 Set-Clipboard 也报「所请求的剪贴板操作失败」）；首跑一次 O-04 因折叠过渡动画未结束的时序抖动失败，复跑 55→54 通过，非回归。
+- `--bench` demo.md 2.8ms；exe 3.55MB。
