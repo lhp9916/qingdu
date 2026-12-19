@@ -35,6 +35,29 @@ const MAX_MANIFEST_BYTES: u64 = 64 * 1024;
 const MAX_SETUP_BYTES: u64 = 64 * 1024 * 1024;
 const CONNECT_TIMEOUT_SECS: u64 = 4;
 
+/// 应用数据根目录：%LOCALAPPDATA%\QingDu（仅本用户可写）。
+pub fn local_app_data_dir() -> PathBuf {
+    std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(std::env::temp_dir)
+        .join("QingDu")
+}
+
+/// 更新暂存目录：%LOCALAPPDATA%\QingDu\update（不用 %TEMP%，避免共享写入面）。
+fn update_dir() -> PathBuf {
+    local_app_data_dir().join("update")
+}
+
+/// 随机后缀：时间戳纳秒 + pid，避免固定/可预测文件名。
+fn nonce() -> String {
+    let t = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    format!("{:x}{:x}", t, std::process::id())
+}
+
 #[derive(Deserialize, Debug)]
 struct Asset {
     name: String,
@@ -135,10 +158,30 @@ fn verify_and_parse(bytes: &[u8]) -> Result<Manifest, String> {
         .ok_or_else(|| "内置公钥无效".to_string())?;
     let key = VerifyingKey::from_bytes(&pub_bytes).map_err(|_| "内置公钥无效".to_string())?;
     let sig = Signature::from_bytes(&sig_arr);
-    use ed25519_dalek::Verifier;
-    key.verify(&payload, &sig)
+    key.verify_strict(&payload, &sig)
         .map_err(|_| "更新清单签名校验失败".to_string())?;
-    serde_json::from_slice::<Manifest>(&payload).map_err(|_| "更新清单内容无效".to_string())
+    let manifest: Manifest =
+        serde_json::from_slice(&payload).map_err(|_| "更新清单内容无效".to_string())?;
+    validate_manifest(&manifest)?;
+    Ok(manifest)
+}
+
+/// 清单形状校验：版本号、setup 名称/大小/64 位十六进制 SHA-256/https URL。
+fn validate_manifest(m: &Manifest) -> Result<(), String> {
+    if parse_version(&m.version).is_none() {
+        return Err("更新清单版本号无效".to_string());
+    }
+    let s = &m.assets.setup;
+    if s.name.trim().is_empty()
+        || s.size == 0
+        || s.size > MAX_SETUP_BYTES
+        || s.sha256.len() != 64
+        || !s.sha256.chars().all(|c| c.is_ascii_hexdigit())
+        || !s.url.starts_with("https://")
+    {
+        return Err("更新清单 setup 字段无效".to_string());
+    }
+    Ok(())
 }
 
 fn url_with_prefix(prefix: &str, url: &str) -> String {
@@ -406,34 +449,44 @@ fn run_check(
     }
 
     let setup = &manifest.assets.setup;
-    let dir = std::env::temp_dir().join("qingdu-update");
+    let want_sha = setup.sha256.trim().to_ascii_lowercase();
+    let dir = update_dir();
     if fs::create_dir_all(&dir).is_err() {
         emit(json!({ "type": "update-error", "manual": manual, "message": "无法创建更新目录" }));
         return;
     }
-    let dest = dir.join(safe_file_name(&setup.name));
-    let want_sha = setup.sha256.trim().to_ascii_lowercase();
-    // 清掉旧版本安装包 / 残留 .part / 上次的 apply-update.ps1，避免 %TEMP% 越积越多
+    let ver_prefix = format!("QingDu-Setup-{}-", manifest.version);
+    // 清理旧版本安装包 / 残留 .part / 旧 ps1；同版本且校验通过的安装包直接复用
     if let Ok(rd) = fs::read_dir(&dir) {
         for ent in rd.flatten() {
-            let name = ent.file_name();
-            let name = name.to_string_lossy();
-            let keep = name == dest.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-            if !keep && (name.starts_with("QingDu-Setup-") || name.ends_with(".part") || name == "apply-update.ps1") {
-                let _ = fs::remove_file(ent.path());
+            let name = ent.file_name().to_string_lossy().into_owned();
+            let path = ent.path();
+            if !path.is_file() {
+                continue;
+            }
+            if name.ends_with(".part") || name.ends_with(".ps1") {
+                let _ = fs::remove_file(&path);
+                continue;
+            }
+            if name.starts_with("QingDu-Setup-") {
+                if name.starts_with(&ver_prefix) && name.ends_with(".exe") {
+                    let size_ok = fs::metadata(&path).map(|m| m.len() == setup.size).unwrap_or(false);
+                    if size_ok && sha256_file(&path).as_deref() == Some(want_sha.as_str()) {
+                        emit(json!({ "type": "update-ready", "manual": manual, "version": manifest.version, "path": path.to_string_lossy(), "sha256": want_sha, "mirror": manifest_mirror }));
+                        return;
+                    }
+                }
+                let _ = fs::remove_file(&path);
             }
         }
     }
-    if let Ok(md) = fs::metadata(&dest) {
-        if md.is_file() && md.len() == setup.size && !want_sha.is_empty() {
-            // 可能是上次已下载好的同版本安装包，流式校验通过则直接复用
-            if sha256_file(&dest).as_deref() == Some(want_sha.as_str()) {
-                emit(json!({ "type": "update-ready", "manual": manual, "version": manifest.version, "path": dest.to_string_lossy(), "sha256": want_sha, "mirror": manifest_mirror }));
-                return;
-            }
-        }
-        let _ = fs::remove_file(&dest);
-    }
+    // 随机文件名，避免可预测路径被预先占位/替换
+    let dest = dir.join(format!(
+        "{}{}-{}.exe",
+        ver_prefix,
+        safe_file_name(&setup.name).trim_start_matches(&ver_prefix).trim_end_matches(".exe"),
+        nonce()
+    ));
     emit(json!({ "type": "update-downloading", "manual": manual, "version": manifest.version }));
     match download_verified(&prefixes, setup, &dest) {
         Ok(prefix) => emit(json!({
@@ -470,8 +523,9 @@ fn ps_quote(s: &str) -> String {
     s.replace('\'', "''")
 }
 
-/// 等本进程退出 → 静默安装新版本到同一目录 → 重新启动。返回 true 表示已派发（调用方应立刻退出）。
-pub fn launch_installer(setup: &PathBuf) -> bool {
+/// 等本进程退出 →（在 PowerShell 内再次复核 SHA-256）→ 静默安装到同一目录 → 重新启动。
+/// 复核不通过时跳过安装、仅重启旧版本。返回 true 表示已派发（调用方应立刻退出）。
+pub fn launch_installer(setup: &PathBuf, want_sha: &str) -> bool {
     let Ok(exe) = std::env::current_exe() else {
         return false;
     };
@@ -479,22 +533,27 @@ pub fn launch_installer(setup: &PathBuf) -> bool {
     let setup_s = ps_quote(&setup.to_string_lossy());
     let exe_s = ps_quote(&exe.to_string_lossy());
     let dir_s = ps_quote(&exe.parent().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default());
+    let sha_s = ps_quote(&want_sha.trim().to_ascii_lowercase());
     let script = format!(
         r#"$ErrorActionPreference='SilentlyContinue'
 $deadline=(Get-Date).AddSeconds(25)
 while ((Get-Process -Id {pid} -ErrorAction SilentlyContinue) -and ((Get-Date) -lt $deadline)) {{ Start-Sleep -Milliseconds 150 }}
 Start-Sleep -Milliseconds 250
-$a = @('/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/CURRENTUSER','/CLOSEAPPLICATIONS','/DIR="{dir_s}"')
-$p = Start-Process -FilePath '{setup_s}' -ArgumentList $a -Wait -PassThru
+$hash = $null
+try {{ $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath '{setup_s}').Hash.ToLower() }} catch {{}}
+if ($hash -eq '{sha_s}') {{
+  $a = @('/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/CURRENTUSER','/CLOSEAPPLICATIONS','/DIR="{dir_s}"')
+  $p = Start-Process -FilePath '{setup_s}' -ArgumentList $a -Wait -PassThru
+}}
 Start-Process -FilePath '{exe_s}'
 Remove-Item -LiteralPath $PSCommandPath -Force -ErrorAction SilentlyContinue
 "#
     );
-    let dir = std::env::temp_dir().join("qingdu-update");
+    let dir = update_dir();
     if fs::create_dir_all(&dir).is_err() {
         return false;
     }
-    let script_path = dir.join("apply-update.ps1");
+    let script_path = dir.join(format!("apply-{}.ps1", nonce()));
     // UTF-8 BOM，保证中文用户名/路径在 PowerShell 5.1 下也能正确解析
     let mut bytes: Vec<u8> = vec![0xEF, 0xBB, 0xBF];
     bytes.extend_from_slice(script.as_bytes());
@@ -502,7 +561,14 @@ Remove-Item -LiteralPath $PSCommandPath -Force -ErrorAction SilentlyContinue
         return false;
     }
     use std::process::Command;
-    let mut cmd = Command::new("powershell.exe");
+    // 用绝对路径调系统 PowerShell，避免被工作目录里的同名 exe 劫持
+    let ps_exe = std::env::var_os("SystemRoot")
+        .map(|r| PathBuf::from(r).join("System32").join("WindowsPowerShell").join("v1.0").join("powershell.exe"))
+        .filter(|p| p.exists());
+    let mut cmd = match ps_exe {
+        Some(p) => Command::new(p),
+        None => Command::new("powershell.exe"),
+    };
     cmd.args([
         "-NoProfile",
         "-NonInteractive",
@@ -554,7 +620,7 @@ pub fn valid_external_url(url: &str) -> bool {
     }
     !url
         .chars()
-        .any(|c| c.is_whitespace() || c.is_control() || c == '"' || c == '<' || c == '>')
+        .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '"' | '<' | '>' | '\\'))
 }
 
 /// 直接用 ShellExecuteW 让系统打开链接——不经过 cmd.exe，URL 里的 & | ^ 等不会被解释。

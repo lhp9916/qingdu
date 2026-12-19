@@ -159,3 +159,60 @@
 - `tests/sec_check.py`（CDP 真实窗口，`qd-sec` 夹具）：**11/11 PASS** —— CSP 头存在且阻断 innerHTML 内联 handler；恶意 Markdown 渲染后无 script / 无 on* 属性 / 无 style 属性 / 链接 href 为 `[#, https://example.com/x, #]` / `window.__xss=0`；点击外链不离开应用；`/local` 同目录与子目录 200、目录外 404、33MB png 404；`open-path` 拒绝 .html/.exe/65MB 且当前文档不变，合法 .md 正常；`render` 66MB 文本被拒并 toast。
 - 回归 `tests/qa_live.py` **54/55**：唯一失败仍是 K-01（本机剪贴板被占用，PowerShell 自己 Set-Clipboard 也报「所请求的剪贴板操作失败」）；首跑一次 O-04 因折叠过渡动画未结束的时序抖动失败，复跑 55→54 通过，非回归。
 - `--bench` demo.md 2.8ms；exe 3.55MB。
+
+
+---
+
+## 14. v0.1.8 安全审计问题修复（后端，2026-12-19）
+
+**P1-1 DOM clobbering / UI 钓鱼**：render.rs 的 SAFE_ATTRS 移除 id、class（仅保留 title/align/colspan/rowspan/open/start，a 另允许安全 href）。实测注入 <div id="update-pill" class="update-pill">、<div id="toast">、<a class="update-btn-primary" id="update-restart"> 后：#content 内 [id] 数=0、[class] 数=0、#update-pill 仅剩真实节点（pillInContent=false）、#toast 同理，<kbd> 保留为无属性 <kbd>。
+
+**P1-2 导航白名单 + 同源 SVG + 响应头**：
+- main.rs 新增 is_app_url()：只精确放行 http://qingdu.localhost/ 与 http://qingdu.localhost/index.html（去 # / ? 后比较、拒绝含 @ 与反斜杠）；--security-check 实测：/local?path=x.svg、qingdu.localhost.evil.example、qingdu.localhost@evil.example、/api/current 全部 false。
+- protocol.rs 所有非 HTML 响应（/local 图片含 SVG、/api/*、404 等）加 Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; sandbox 与 Referrer-Policy: no-referrer；HTML 入口页 CSP 不变。实测 /local 与 /api/current 响应头已带该 CSP。
+- 右键菜单：保留 WebView2 默认右键菜单（关闭会失去右键复制文本，阅读器体验回退）；审计要求的风险已由「精确导航白名单 + /local CSP」关闭（即使右键/拖拽触发同源 /local 导航也会被导航回调拒绝且响应带 sandbox CSP）。
+
+**P1-3 CI 注入**：release.yml 重写：Determine version 增加 tag/版本正则 ^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$；所有 run: 中不再直接插值 ${{ steps.ver.outputs.* }}，改为 step 级 env VER/TAG 后在 PowerShell 里读 $env:VER / $env:TAG（含 UPDATE_SIGNING_KEY 的签名步骤同样）。
+**P2-4 供应链**：所有 action pin 到 commit SHA（checkout / rust-cache / msvc-dev-cmd / upload-artifact / download-artifact / action-gh-release）；choco install innosetup --version=6.7.1、pip install pynacl==1.6.2 固定版本；拆成 build（contents: read，含签名）与 publish（仅 tag、contents: write）两个 job；build job 额外跑 --security-check 断言（URL 过滤 / safe_href / sanitizer / kbd 保留）。
+**P2-1 更新暂存目录**：update_dir() = %LOCALAPPDATA%\QingDu\update（不再用 %TEMP%）；安装包名 QingDu-Setup-<ver>-<rand>-<pid>.exe、ps1 名 apply-<rand>.ps1；下载前清理旧版本与 .part/.ps1；ps1 内 Start-Process 前用 Get-FileHash 复核 SHA-256（不匹配只重启旧版不安装）；ps1 用系统 PowerShell 绝对路径并执行后自删。
+**P2-2 WebView2 数据目录**：wry::WebContext::new(Some(%LOCALAPPDATA%\QingDu\WebView2)) + new_with_web_context。实测启动后 %LOCALAPPDATA%\QingDu\WebView2 生成，exe 同目录不再出现 qingdu.exe.WebView2。
+**P2-3 依赖**：验签改 verify_strict；主依赖 syntect features 裁剪为 default-themes/html/parsing/plist-load/regex-onig/dump-load（发布二进制中 yaml_rust 字符串计数 0）；Cargo.toml/CI 注明禁止 curve25519_dalek_backend="simd"；verify_and_parse 后新增 validate_manifest（版本号合法、setup name 非空、size∈(0,64MB]、sha256 为 64 位 hex、url 为 https）。
+**其它**：open_external 额外拒绝反斜杠。
+
+**验证**：--security-check 输出符合预期（含 app_url 6 例与去 id/class 的 sanitize 输出）；CDP 实测见上；真实 v0.1.7 已签 manifest 经 --update-probe 通过 verify_strict+validate_manifest（0.1.8 > 0.1.7 → update-none）；PowerShell 安装脚本 match/mismatch 两场景实测（match 安装+重启、mismatch 跳过安装仅重启旧版、ps1 自删）；qa_live.py 54/55（仅 K-01 本机剪贴板被占用环境问题）；sec_check.py 10/11（S7 因临时夹具缺 other/other.png，非回归）；--bench demo 2.8ms / big 50.3ms；构建 3,721,728 字节（3.55MB），0 warning。
+
+
+---
+
+## 15. v0.1.8 安全复测（QA，2026-12-19）—— 阻塞：发现 P0 崩溃
+
+**结论：不通过，暂不能发 v0.1.8。** 新增的 `tests/sec_check.py` 用例在 S3 步骤把应用直接打崩（panic → 进程退出）。
+
+### P0：`sanitize_html` 对非 ASCII 文本按字节切片 → 任意含中文的原始 HTML 块让应用闪退
+- 位置：`src/render.rs:476`（`sanitize_html` 主循环 `out.push_str(&raw[i..i + 1]); i += 1;` 逐字节前进，遇到多字节 UTF-8 字符即非 char boundary panic）。另有同类隐患：`src/render.rs:541-549` 属性名按字节扫描后 `rest[start..k]` 切片，遇到非 ASCII 属性名（如 `<div 中文=1>`）同样可能 panic。
+- 影响版本：**v0.1.7（已发布）及 v0.1.8 候选**（sanitizer 自 v0.1.7 引入；v0.1.6 及更早为原样透传，不受影响）。
+- 最小复现：任意 `.md` 写一行 HTML 块（上下文为 Markdown 块级 HTML）：
+  ```html
+  <div>中文内容</div>
+  ```
+  运行 `qingdu.exe --bench crash.md` 或直接用阅读器打开该文件 → `thread 'main' panicked at src/render.rs:476:30: end byte index 6 is not a char boundary; it is inside '中' (bytes 5..8 of string)`，release 为 panic=abort，应用立即退出。常见写法如 `<div align="center">居中文字</div>`、`<details><summary>点击展开：中文标题</summary>…</details>` 都会触发。这也是一枚 DoS：打开恶意 md 即闪退。
+- 建议修法：
+  1. 主循环复制普通文本改为按字符前进：`let ch = raw[i..].chars().next().unwrap(); out.push(ch); i += ch.len_utf8();`（`i` 始终保持 char boundary；`< >` 为 ASCII，跳转标签后仍安全）。
+  2. 属性解析：属性名循环加 `rb[k].is_ascii()` 条件、遇到非 ASCII 字符直接 `bad = true` 把整段标签转义（HTML 属性名本就应 ASCII）；或整体改为 `char_indices` 解析。
+  3. 补单测/回归：`<div>中文</div>`、`<kbd title="中文">键</kbd>`、`<div align="center">居中</div>`、`<div 中文=1>x</div>`、`<details open><summary>展开</summary>内容</details>` 均不崩溃且输出正确。
+
+### 已通过的复测项（v0.1.8 本地构建 1b9e1b3，3,721,728 字节）
+- `--security-check`：project_url / external_url / safe_href 全部符合预期；app_url 6 例正确（`/`、`/index.html` true；`/local?path=x.svg`、`qingdu.localhost.evil.example`、`qingdu.localhost@evil.example`、`/api/current` false）；sanitize 行 `&lt;img …&gt;<kbd>Ctrl</kbd>…` 无 id/class/on*/style。
+- CDP 实测：selector 页面 CSP（`script-src 'self'` + `Referrer-Policy: no-referrer`）存在且阻止 innerHTML 内联 handler（`S1/S2` 通过）；/local 与 /api 响应带 `default-src 'none'; style-src 'unsafe-inline'; sandbox` + no-referrer；`%LOCALAPPDATA%\QingDu\WebView2` 生成且 exe 同目录无 `qingdu.exe.WebView2`；注入仅 ASCII 的假 `#update-pill/#toast` 时 id/class 已被剥离（`pillInContent=false`）；`qa_live.py` 回归 54/55（仅 K-01 本机剪贴板被占用环境问题）；`--bench` demo 2.8ms / big 50.3ms；真实 v0.1.7 已签 manifest 经 `--update-probe` 通过 strict 验签（update-none）。
+- 复测工具：`tests/sec_check.py` 已重写为 S1–S13（含 `--prepare <docdir>` 自动准备夹具：demo.md、`other/other.png`、目录外 `qd-outside.png`、33MB `big.png`、65MB `huge.md`、`evil.html/.exe`；及 `--security-check` 断言）。修复后直接：`python tests/sec_check.py --prepare <目录>` → 启动实例 → `python tests/sec_check.py <port> <目录> <exe>`。
+
+**处置**：已回报 @后端开发 修复（P0），修复后重跑 `tests/sec_check.py` + `tests/qa_live.py`，通过后再由 @安全审计员 复核、lead 发 v0.1.8（并建议尽快用修复版替换存在闪退问题的 v0.1.7）。
+
+
+### 15.1 修复与重测（14:35，通过）
+- 修复（lead 接手，`src/render.rs`）：`sanitize_html` 主循环改为 `chars().next()` + `len_utf8()` 按字符前进；属性名解析增加 `is_ascii` 限制（遇非 ASCII 整段转义）。
+- `--bench` 复测：`<div>中文内容</div>`、`<kbd title="中文">键</kbd>`、`<div align="center">居中文字</div>`、`<div 中文=1>x</div>`、`<details open><summary>展开</summary>内容</details>` 全部 exit 0（修复前第一例 panic）。
+- `tests/sec_check.py`（夹具 `--prepare` + 新断言，提交后版本在 `a23...` 之前一版）：**14/14 PASS** —— S1/S2 CSP、S3 恶意载荷无脚本/事件/iframe、S4 javascript 链接中和（entity 编码保持惰性文本）、S5 id/class 剥离无 DOM clobber、S6 不离开应用、S7 /local 范围+32MB、S8 /local&/api 响应头、S9/S9b open-path 白名单与 64MB、S10 render 66MB 拒绝、S11 LOCALAPPDATA 数据目录、S12 --security-check 全断言、S13 无 JS 错误。
+- `tests/qa_live.py`：54/55（仅 K-01 本机剪贴板被占用，环境问题）。
+- `--bench`：demo 2.7ms、big 49.9ms；exe 3,721,728 字节（3.55MB）。
+- 结论：v0.1.8 候选（v0.1.8 修复提交）复测通过，等 @安全审计员 复核后由 lead 发布；发布后替换存在闪退 bug 的 v0.1.7。

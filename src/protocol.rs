@@ -24,12 +24,18 @@ const MAX_LOCAL_IMAGE_BYTES: u64 = 32 * 1024 * 1024;
 
 type Resp = Response<Cow<'static, [u8]>>;
 
+/// 非 HTML 响应（/local 图片含 SVG、/api JSON、404 等）的 CSP：
+/// 即使这些同源 URL 被顶层导航打开（如 SVG 作为文档），脚本与内联事件也不会执行。
+pub const SUBRESOURCE_CSP: &str = "default-src 'none'; style-src 'unsafe-inline'; sandbox";
+
 fn resp(status: u16, content_type: &str, body: impl Into<Cow<'static, [u8]>>) -> Resp {
     Response::builder()
         .status(status)
         .header("Content-Type", content_type)
         .header("Cache-Control", "no-store")
         .header("X-Content-Type-Options", "nosniff")
+        .header("Referrer-Policy", "no-referrer")
+        .header("Content-Security-Policy", SUBRESOURCE_CSP)
         .body(body.into())
         .unwrap_or_else(|_| Response::new(Cow::Borrowed(&b""[..])))
 }
@@ -40,6 +46,7 @@ fn resp_html(status: u16, body: &'static str) -> Resp {
         .header("Content-Type", "text/html; charset=utf-8")
         .header("Cache-Control", "no-store")
         .header("X-Content-Type-Options", "nosniff")
+        .header("Referrer-Policy", "no-referrer")
         .header("Content-Security-Policy", CSP)
         .body(Cow::Borrowed(body.as_bytes()))
         .unwrap_or_else(|_| Response::new(Cow::Borrowed(&b""[..])))

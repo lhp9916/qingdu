@@ -1,6 +1,6 @@
 ; 清读 QingDu — Inno Setup 安装脚本
 #ifndef MyAppVersion
-  #define MyAppVersion "0.1.7"
+  #define MyAppVersion "0.1.8"
 #endif
 #define MyAppName "清读 QingDu"
 #define MyAppPublisher "QingDu"

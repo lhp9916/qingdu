@@ -6,18 +6,19 @@ on:
       - "v*"
   workflow_dispatch:
 
-permissions:
-  contents: write
-
 jobs:
-  windows-x64:
+  build:
     runs-on: windows-latest
+    # 构建任务只读仓库；签名密钥仅在此 job 的 manifest 步骤中出现
+    permissions:
+      contents: read
     env:
       # 静态链接 CRT，安装包里的 exe 不依赖 VC 运行库
+      # 注意：不要设置 curve25519_dalek_backend="simd"（RUSTSEC-2026-0620，AVX-512 后端 bug）
       RUSTFLAGS: "-C target-feature=+crt-static"
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Rust toolchain (msvc, stable)
         run: |
@@ -25,12 +26,12 @@ jobs:
           rustup default stable-x86_64-pc-windows-msvc
 
       - name: Cache cargo
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: ". -> target"
 
-      - name: MSVC dev environment (rc.exe for the icon resource)
-        uses: ilammy/msvc-dev-cmd@v1
+      - name: MSVC dev environment (rc.exe + C compiler for ring / onig)
+        uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1.13.0
 
       - name: Build release
         run: cargo build --release --locked
@@ -45,12 +46,23 @@ jobs:
       - name: Smoke test (bench demo)
         shell: pwsh
         run: |
-          # 带窗口子系统的 exe 在 pwsh 里 \`&\` 不会等待，用 Start-Process -Wait 取退出码并收集 stdout
+          # 带窗口子系统的 exe 在 pwsh 里不会等待，用 Start-Process -Wait 取退出码并收集 stdout
           $p = Start-Process -FilePath .\target\release\qingdu.exe -ArgumentList '--bench','samples\demo.md' -Wait -PassThru -NoNewWindow -RedirectStandardOutput bench.json
           if ($p.ExitCode -ne 0) { Write-Error "bench exited $($p.ExitCode)"; exit 1 }
           $j = Get-Content bench.json -Raw | ConvertFrom-Json
           Write-Host "bench: ms=$($j.ms) outline=$($j.outline) bytes=$($j.bytes)"
           if ($j.outline -ne 25 -or $j.ms -ge 100) { Write-Error "unexpected bench result"; exit 1 }
+
+      - name: Security self-check (URL validators + sanitizer)
+        shell: pwsh
+        run: |
+          $p = Start-Process -FilePath .\target\release\qingdu.exe -ArgumentList '--security-check' -Wait -PassThru -NoNewWindow -RedirectStandardOutput security-check.txt
+          if ($p.ExitCode -ne 0) { Write-Error "security-check exited $($p.ExitCode)"; exit 1 }
+          $t = Get-Content security-check.txt -Raw
+          if ($t -notmatch "project_url\s+false\s+https://github\.com/lhp9916/qingdu&calc") { Write-Error "open-url char filter failed"; exit 1 }
+          if ($t -notmatch "safe_href\s+#\s+javascript:alert\(1\)") { Write-Error "safe_href failed"; exit 1 }
+          if ($t -notmatch "sanitize\s+&lt;img") { Write-Error "sanitizer failed"; exit 1 }
+          if ($t -notmatch "<kbd>Ctrl</kbd>") { Write-Error "sanitizer dropped kbd"; exit 1 }
 
       - name: Determine version
         id: ver
@@ -62,47 +74,69 @@ jobs:
             $ver = (Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1).Matches[0].Groups[1].Value
             $v = "v$ver"
           }
-          echo "version=$($v.TrimStart('v'))" >> $env:GITHUB_OUTPUT
+          if ($v -notmatch '^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$') {
+            Write-Error "invalid version/tag: $v"; exit 1
+          }
+          echo "version=$($v.Substring(1))" >> $env:GITHUB_OUTPUT
           echo "tag=$v" >> $env:GITHUB_OUTPUT
 
       - name: Install Inno Setup
         shell: pwsh
-        run: choco install innosetup -y --no-progress
+        run: choco install innosetup --version=6.7.1 -y --no-progress
 
       - name: Build installer
         shell: pwsh
+        env:
+          VER: ${{ steps.ver.outputs.version }}
         run: |
           $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
-          & $iscc "/DMyAppVersion=${{ steps.ver.outputs.version }}" "installer\qingdu.iss"
+          & $iscc "/DMyAppVersion=$env:VER" "installer\qingdu.iss"
           if ($LASTEXITCODE -ne 0) { exit 1 }
           Get-ChildItem dist
 
       - name: Portable zip
         shell: pwsh
-        run: Compress-Archive -Path target\release\qingdu.exe -DestinationPath "dist\QingDu-Portable-${{ steps.ver.outputs.version }}-win-x64.zip" -Force
+        env:
+          VER: ${{ steps.ver.outputs.version }}
+        run: Compress-Archive -Path target\release\qingdu.exe -DestinationPath "dist\QingDu-Portable-$env:VER-win-x64.zip" -Force
 
       - name: Signed update manifest (update.json)
         shell: pwsh
         env:
           UPDATE_SIGNING_KEY: ${{ secrets.UPDATE_SIGNING_KEY }}
+          VER: ${{ steps.ver.outputs.version }}
+          TAG: ${{ steps.ver.outputs.tag }}
         run: |
-          python -m pip install --quiet pynacl
-          python scripts/make_update_manifest.py --version "${{ steps.ver.outputs.version }}" --tag "${{ steps.ver.outputs.tag }}" --dist dist --out dist/update.json
+          python -m pip install --quiet pynacl==1.6.2
+          python scripts/make_update_manifest.py --version "$env:VER" --tag "$env:TAG" --dist dist --out dist/update.json
           if ($LASTEXITCODE -ne 0) { Write-Error "manifest signing failed"; exit 1 }
           Get-Item dist\update.json | Select-Object Name, Length
 
       - name: Upload workflow artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: QingDu-${{ steps.ver.outputs.version }}-win-x64
+          name: QingDu-${{ steps.ver.outputs.version }}-x64
           path: |
             dist/*.exe
             dist/*.zip
             dist/update.json
 
+  publish:
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download build artifacts
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: QingDu-*-x64
+          path: dist
+          merge-multiple: true
+
       - name: Publish GitHub Release
-        if: startsWith(github.ref, 'refs/tags/')
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
           name: 清读 QingDu ${{ github.ref_name }}
           generate_release_notes: true

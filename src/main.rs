@@ -90,6 +90,18 @@ const MAX_DOC_BYTES: u64 = 64 * 1024 * 1024;
 /// 允许通过 open-path / 最近打开 直接打开的扩展名。
 const DOC_EXTENSIONS: &[&str] = &["md", "markdown", "mdown", "mkd", "mkdn", "mdwn", "txt"];
 
+/// 窗口内唯一允许的导航目标：应用自身的入口页。只做精确匹配，
+/// 不能简单 starts_with("http://qingdu.localhost")（会放行
+/// http://qingdu.localhost.evil.example、http://qingdu.localhost@evil 等）。
+fn is_app_url(url: &str) -> bool {
+    if url.contains('@') || url.contains('\\') {
+        return false;
+    }
+    let no_frag = url.split('#').next().unwrap_or(url);
+    let no_query = no_frag.split('?').next().unwrap_or(no_frag);
+    no_query == "http://qingdu.localhost/" || no_query == "http://qingdu.localhost/index.html"
+}
+
 fn is_doc_path(path: &Path) -> bool {
     path.extension()
         .map(|e| e.to_string_lossy().to_ascii_lowercase())
@@ -165,8 +177,18 @@ fn main() {
         for h in ["javascript:alert(1)", "data:text/html,x", "vbscript:x", "#h-1", "https://example.com/x", "/rel/path.md", "mailto:a@b.c"] {
             println!("safe_href\t{}\t{}", render::safe_href(h), h);
         }
+        for u in [
+            "http://qingdu.localhost/",
+            "http://qingdu.localhost/index.html",
+            "http://qingdu.localhost/local?path=x.svg",
+            "http://qingdu.localhost.evil.example/",
+            "http://qingdu.localhost@evil.example/",
+            "http://qingdu.localhost/api/current",
+        ] {
+            println!("app_url\t{}\t{}", is_app_url(u), u);
+        }
         let mut out = String::new();
-        render::sanitize_html("<img src=x onerror=alert(1)><kbd class=\"k\" onclick=\"x\">Ctrl</kbd><script>evil()</script><a href=\"javascript:evil()\" title=\"t\">x</a><div style=\"color:red\">d</div>", &mut out);
+        render::sanitize_html("<img src=x onerror=alert(1)><kbd class=\"k\" id=\"update-pill\" onclick=\"x\">Ctrl</kbd><script>evil()</script><a href=\"javascript:evil()\" title=\"t\" class=\"update-btn-primary\">x</a><div style=\"color:red\" id=\"toast\">d</div>", &mut out);
         println!("sanitize\t{}", out);
         return;
     }
@@ -222,9 +244,15 @@ fn main() {
         }
     }
 
+    // WebView2 用户数据目录固定放到 %LOCALAPPDATA%\QingDu\WebView2：
+    // 默认会落在 exe 同目录，管理员安装到 Program Files 后普通用户不可写会启动失败。
+    let webview_data_dir = update::local_app_data_dir().join("WebView2");
+    let _ = std::fs::create_dir_all(&webview_data_dir);
+    let mut web_context = wry::WebContext::new(Some(webview_data_dir));
+
     let proto_state = state.clone();
     let ipc_proxy = proxy.clone();
-    let webview = match WebViewBuilder::new()
+    let webview = match WebViewBuilder::new_with_web_context(&mut web_context)
         .with_url("http://qingdu.localhost/")
         .with_background_color((250, 250, 250, 255))
         .with_custom_protocol("qingdu".to_string(), move |_id, req| {
@@ -232,7 +260,7 @@ fn main() {
         })
         // 只允许应用自身页面在窗口内导航；外链一律交系统浏览器打开（同时阻止外部页面拿到 IPC）
         .with_navigation_handler(|url: String| {
-            if url.starts_with("http://qingdu.localhost") {
+            if is_app_url(&url) {
                 true
             } else {
                 update::open_external(&url);
@@ -627,7 +655,7 @@ fn handle_ipc(
                         notify(webview, json!({ "type": "update-error", "manual": true, "message": "更新包校验失败，请重新检查更新" }));
                         return false;
                     }
-                    if update::launch_installer(&path) {
+                    if update::launch_installer(&path, &sha) {
                         true
                     } else {
                         notify(webview, json!({ "type": "update-error", "manual": true, "message": "无法启动安装程序" }));

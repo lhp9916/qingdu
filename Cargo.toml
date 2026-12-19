@@ -1,6 +1,6 @@
 [package]
 name = "qingdu"
-version = "0.1.7"
+version = "0.1.8"
 edition = "2021"
 description = "清读 QingDu — 轻量本地 Markdown 阅读器"
 publish = false
@@ -16,7 +16,10 @@ webview2-com-sys = { path = "vendor/webview2-com-sys" }
 tao = "0.38"
 wry = "0.58"
 pulldown-cmark = { version = "0.13", default-features = false, features = ["html"] }
-syntect = { version = "5", default-features = false, features = ["default-syntaxes", "default-themes", "html", "parsing", "plist-load", "yaml-load", "regex-onig", "dump-load", "dump-create"] }
+# 运行期只需要解析内置语法 dump（dump-load）+ 读取 tmTheme（plist-load）+ 高亮/HTML。
+# 不再启用 yaml-load / dump-create / default-syntaxes —— 把已停止维护的 yaml-rust 移出发布二进制。
+# 注意：不要设置 RUSTFLAGS cfg curve25519_dalek_backend="simd"（RUSTSEC-2026-0620，AVX-512 后端 bug）。
+syntect = { version = "5", default-features = false, features = ["default-themes", "html", "parsing", "plist-load", "regex-onig", "dump-load"] }
 notify = "8"
 rfd = "0.18"
 serde = { version = "1", features = ["derive"] }

@@ -451,8 +451,10 @@ const SAFE_TAGS: &[&str] = &[
     "mark", "small", "code", "span", "div", "p", "details", "summary", "blockquote", "ul", "ol",
     "li", "a",
 ];
+// 注意：不允许用户 HTML 使用 id / class —— 否则可伪造应用自身 UI（如 #update-pill、
+// #toast、.update-btn-primary）并劫持 getElementById 查询（DOM clobbering）。
 const SAFE_ATTRS: &[&str] = &[
-    "class", "title", "id", "align", "colspan", "rowspan", "open", "start",
+    "title", "align", "colspan", "rowspan", "open", "start",
 ];
 
 fn tag_name_of(s: &str) -> &str {
@@ -471,8 +473,15 @@ pub fn sanitize_html(raw: &str, out: &mut String) {
     let mut i = 0;
     while i < b.len() {
         if b[i] != b'<' {
-            out.push_str(&raw[i..i + 1]);
-            i += 1;
+            // 按字符（而非字节）前进：原始 HTML 块里常有中文等多字节 UTF-8 文本，
+            // 按字节切片会落在 char boundary 中间直接 panic。
+            match raw[i..].chars().next() {
+                Some(ch) => {
+                    out.push(ch);
+                    i += ch.len_utf8();
+                }
+                None => break,
+            }
             continue;
         }
         if raw[i..].starts_with("<!--") {
@@ -536,8 +545,14 @@ pub fn sanitize_html(raw: &str, out: &mut String) {
                 k += 1;
                 continue;
             }
+            // 属性名只允许 ASCII；非 ASCII 一律视为畸形标签整段转义（也保证下面的字节切片落在字符边界上）
+            if !rb[k].is_ascii() {
+                bad = true;
+                break;
+            }
             let start = k;
             while k < rb.len()
+                && rb[k].is_ascii()
                 && !(rb[k] as char).is_ascii_whitespace()
                 && rb[k] != b'='
                 && rb[k] != b'/'
